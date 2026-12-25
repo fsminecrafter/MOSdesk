@@ -399,7 +399,10 @@ static void end_path(void) { pathMode = 0; layout(); easyui.setfocus(0); }
 
 static void do_save_to(const char* p) {
     if (write_all(p)) { strlcpy_safe(path, p, sizeof path); modified = 0; set_msg_path("Saved ", p); }
-    else set_msg_path("Save FAILED: ", p);
+    else {
+        set_msg_path("Save FAILED: ", p);
+        easyui.alert(EASYUI_ALERT_ERROR, "Could not save the file", p);
+    }
 }
 static void do_save(void) { if (path[0]) do_save_to(path); else begin_path(1); }
 
@@ -416,7 +419,11 @@ static void commit_path(void) {
         if (modified && !discardArmed) { discardArmed = 1; set_msg("Unsaved changes - press Enter again to discard them"); return; }
         r = read_all(p); discardArmed = 0;
         if (r == 1) { scroll_fp = scrollT_fp = 0; colOff = 0; set_msg_path("Opened ", p); end_path(); }
-        else set_msg(r < 0 ? "File too large (max 256 KB)" : "Could not open file");
+        else {
+            set_msg(r < 0 ? "File too large (max 256 KB)" : "Could not open file");
+            easyui.alert(EASYUI_ALERT_ERROR, r < 0 ? "The file is too large" : "Could not open the file",
+                         r < 0 ? "MOS Edit opens files up to 256 KB." : p);
+        }
     }
 }
 
@@ -566,7 +573,7 @@ static void on_canvas_release(int v) { (void)v; dragging = 0; }
 static void on_resize(int w) { (void)w; layout(); reveal(); refresh(); }
 static void on_close(int v) {
     (void)v;
-    if (modified && !closeArmed) { closeArmed = 1; easyui.messagebox("Unsaved changes", "Press Ctrl+S to save, or close the window again to discard them."); return; }
+    if (modified && !closeArmed) { closeArmed = 1; easyui.alert(EASYUI_ALERT_WARNING, "Unsaved changes", "Press Ctrl+S to save, or close the window again to discard them."); return; }
     easyui.quit();
 }
 

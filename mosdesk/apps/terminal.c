@@ -12,14 +12,19 @@
  * out (format, mount, reboot, dhcp, ...) are named and refused, and any
  * other word is looked up as a program and started as a user process.
  *
+ * A program runs in the foreground: what it prints appears here while it
+ * runs, and the prompt comes back when it has ended. Ctrl+C ends it. With
+ * a trailing & (`calc &`) it is only started, as a process of its own, and
+ * the prompt is back at once; what it prints is not shown.
+ *
  * `root <command>` runs a kernel terminal command after the kernel has
  * checked your account password (SYS_ROOT); the password is then not asked
  * for again for five minutes. An auto-login account has no password, so it
  * answers a y/N question instead. `root -k` forgets it, `root -v` renews it.
  *
- * Keys: Enter runs, Up/Down walk the history, Left/Right/Home/End/Delete
- * edit the line, Tab completes a file name, Ctrl+L clears, Ctrl+C drops
- * the line. Held keys repeat.
+ * Keys: Enter runs, Ctrl+C ends the running program, Up/Down walk the history, Left/Right/Home/End/Delete
+ * edit the line, Tab completes a file name, Ctrl+L clears, Ctrl+C at the
+ * prompt drops the line. Held keys repeat.
  *
  * Scrolling: the mouse wheel, the scrollbar (drag it, or click above or
  * below the thumb), PgUp/PgDn, Shift+Up/Down one line, Ctrl+Home/End the
@@ -30,6 +35,8 @@
 #include "stdlib.h"
 #include "string.h"
 #include "net.h"
+#include "process.h"
+#include "popup.h"
 #include "user_sysinfo.h"
 #if defined(__has_include)
 #if __has_include("../settings.h")
@@ -111,6 +118,16 @@ static int root_running;
 static int root_timer;
 static syscall_root_t root_request;
 
+/* The program running in the foreground, and the ones started with `&`. */
+static long fg_pid;
+static char fg_name[64];
+static int fg_stopping;              /* Ctrl+C was pressed */
+static int fg_timer;
+#define MAX_BACKGROUND 16
+static struct { long pid; char name[64]; } background[MAX_BACKGROUND];
+static int background_timer;
+static int run_in_background;        /* the line being run ended in & */
+
 static line_t* line_at(int index) {
     return &lines[(line_first + index) % MAX_LINES];
 }
@@ -129,23 +146,44 @@ static int text_limit(void) {
     return width > 40 ? width : 40;
 }
 
+/* A width that is never less than the character's own share of a line. */
+static int char_width(char c) {
+    static uint8_t widths[128];
+    uint8_t* w = &widths[(unsigned char)c & 127];
+    if (!*w) {
+        char text[2] = {c, '\0'};
+        *w = (uint8_t)(easyui.textwidth(text, TS) + 1);
+    }
+    return *w;
+}
+
+static int at_line_start = 1;
+
 /* Appends text, starting new lines at '\n' and where the window is full. */
 static void out(const char* text) {
-    static int at_line_start = 1;
     int before = line_count, first_before = line_first;
     line_t* line = at_line_start || !line_count ? NULL : line_at(line_count - 1);
+    int limit = text_limit(), width = 0;
+    size_t n = 0;
+    if (line) for (n = 0; line->text[n]; n++) width += char_width(line->text[n]);
     for (const char* p = text; *p; p++) {
-        if (!line) { line = new_line(); at_line_start = 0; }
+        if (!line) { line = new_line(); at_line_start = 0; n = 0; width = 0; }
         if (*p == '\n') { line = NULL; at_line_start = 1; continue; }
         char c = (*p == '\t') ? ' ' : (*p >= 32 && *p < 127) ? *p : '?';
-        size_t n = strlen(line->text);
         line->text[n] = c;
         line->text[n + 1] = '\0';
-        if (n + 2 >= LINE_MAX || easyui.textwidth(line->text, TS) > text_limit()) {
-            line->text[n] = '\0';
+        width += char_width(c);
+        n++;
+        /* The sum is a little too big: measure the line only once it could
+         * be full. */
+        if (n + 1 >= LINE_MAX ||
+            (width > limit && easyui.textwidth(line->text, TS) > limit)) {
+            line->text[n - 1] = '\0';
             line = new_line();
             line->text[0] = c;
             line->text[1] = '\0';
+            n = 1;
+            width = char_width(c);
         }
     }
     /* Someone reading older lines keeps their place: the view moves up by
@@ -164,6 +202,44 @@ static void outc(const char* text, uint32_t color) {
     out_color = color;
     out(text);
     out_color = saved;
+}
+
+static int out_escape;               /* 1: after ESC, 2: inside ESC[... */
+static int out_rewind;               /* after \r */
+
+/* What a program printed: like out(), and in addition \r goes back to the
+ * start of the line (progress counters), \b takes a character back, and
+ * terminal escape sequences (colours) are left out. */
+static void out_program(const char* data, long length) {
+    char text[256];
+    int n = 0;
+    for (long i = 0; i < length; i++) {
+        char c = data[i];
+        if (out_escape) {
+            if (out_escape == 1) out_escape = c == '[' ? 2 : 0;
+            else if (c >= '@' && c <= '~') out_escape = 0;
+            continue;
+        }
+        if (c == 27) { out_escape = 1; continue; }
+        if (c == '\r') { out_rewind = 1; continue; }
+        if (!c || c == 7) continue;
+        if (out_rewind || c == '\b') {
+            text[n] = '\0';
+            out(text);
+            n = 0;
+            if (line_count && !at_line_start && c != '\n') {
+                line_t* line = line_at(line_count - 1);
+                size_t k = strlen(line->text);
+                line->text[c == '\b' && k ? k - 1 : 0] = '\0';
+            }
+            out_rewind = 0;
+            if (c == '\b') continue;
+        }
+        text[n++] = c;
+        if (n == (int)sizeof(text) - 1) { text[n] = '\0'; out(text); n = 0; }
+    }
+    text[n] = '\0';
+    out(text);
 }
 
 static void out_u64(uint64_t value) {
@@ -287,6 +363,7 @@ static void cmd_clear(int argc, char** argv) {
     (void)argc; (void)argv;
     line_first = line_count = 0;
     scroll_back = 0;
+    at_line_start = 1;
 }
 
 static void cmd_echo(int argc, char** argv) {
@@ -760,25 +837,139 @@ static int find_program(const char* name, char* outp, size_t cap) {
     return 0;
 }
 
-static void start_program(const char* path, int argc, char** argv) {
-    const char* args[MAX_ARGS];
-    for (int i = 0; i < argc && i < MAX_ARGS; i++) {
+static const char* crash_reason(unsigned vector) {
+    switch (vector) {
+        case 0: return "divide error";
+        case 6: return "invalid opcode";
+        case 13: return "general protection fault";
+        case 14: return "memory page fault";
+        default: return "CPU exception";
+    }
+}
+
+/* How a program ended, when that is worth a line. */
+static void report_end(const char* name, const mos_wait_result_t* r) {
+    if (r->crashed) {
+        outc(name, color_error);
+        outc(" crashed: ", color_error);
+        outc(crash_reason(r->crash_vector), color_error);
+        outc("\n", color_error);
+    } else if (r->killed) {
+        outc(name, color_dim);
+        outc(" was ended\n", color_dim);
+    } else if (r->exit_code) {
+        outc(name, color_dim);
+        outc(" exited with code ", color_dim);
+        uint32_t saved = out_color;
+        out_color = color_dim;
+        out_u64((uint64_t)r->exit_code);
+        out("\n");
+        out_color = saved;
+    }
+}
+
+/* Shows what the foreground program printed; when it has ended, brings the
+ * prompt back. */
+static void fg_poll(int timer) {
+    (void)timer;
+    static char data[4096];
+    long got = 0;
+    if (!fg_pid) return;
+    /* At most 32 KB a turn, so a program that never stops printing leaves
+     * time for Ctrl+C and drawing. */
+    for (int round = 0; round < 8; round++) {
+        got = mos_spawn_read(fg_pid, data, sizeof data);
+        if (got <= 0) break;
+        if (!fg_stopping) out_program(data, got);
+    }
+    if (got > 0 || got == (long)SYS_ERR_AGAIN) return;
+    mos_wait_result_t r;
+    memset(&r, 0, sizeof r);
+    long waited = mos_waitpid(fg_pid, MOS_WAIT_NOHANG, &r);
+    if (waited == (long)SYS_ERR_AGAIN) return;
+    if (!at_line_start) out("\n");
+    if (fg_stopping) outc("^C\n", color_dim);
+    else if (waited > 0) report_end(fg_name, &r);
+    fg_pid = 0;
+    fg_stopping = 0;
+    easyui.stoptimer(fg_timer);
+    fg_timer = 0;
+    caret_on = 1;
+    easyui.redraw();
+}
+
+static void fg_stop(void) {
+    if (!fg_pid || fg_stopping) return;
+    fg_stopping = 1;
+    mos_task_end((uint64_t)fg_pid);
+    fg_poll(0);
+}
+
+static void background_poll(int timer) {
+    (void)timer;
+    int left = 0;
+    for (int i = 0; i < MAX_BACKGROUND; i++) {
+        if (!background[i].pid) continue;
+        mos_wait_result_t r;
+        long waited = mos_waitpid(background[i].pid, MOS_WAIT_NOHANG, &r);
+        if (waited == (long)SYS_ERR_AGAIN) { left++; continue; }
+        if (waited > 0) report_end(background[i].name, &r);
+        background[i].pid = 0;
+    }
+    if (!left && background_timer) {
+        easyui.stoptimer(background_timer);
+        background_timer = 0;
+    }
+}
+
+/* Starts a program: in the foreground, with its output shown here until it
+ * ends, or on its own (`&`). */
+static void start_program(const char* path, int argc, char** argv, int in_background) {
+    static char resolved[MAX_ARGS][PATH_MAX_];
+    const char* args[MAX_ARGS + 2];
+    args[0] = path;
+    if (argc > MAX_ARGS) argc = MAX_ARGS;
+    for (int i = 0; i < argc; i++) {
         /* Relative file arguments mean files in this folder. */
-        static char resolved[MAX_ARGS][PATH_MAX_];
-        args[i] = argv[i];
+        args[i + 1] = argv[i];
         if (argv[i][0] != '-' && resolve(argv[i], resolved[i], PATH_MAX_) &&
             mos_exists(resolved[i]) == 1)
-            args[i] = resolved[i];
+            args[i + 1] = resolved[i];
     }
-    long result = mos_exec(path, argc ? args : NULL, argc);
-    if (result < 0) error_line(base_name(path), "could not start it");
+    args[argc + 1] = NULL;
+    mos_spawn_opts_t o = { path, args, NULL, cwd, NULL, NULL, 0 };
+    long pid = in_background ? mos_spawn_ex(&o) : mos_spawn_pipe(&o);
+    if (pid <= 0) { error_line(base_name(path), "could not start it"); return; }
+    if (!in_background) {
+        fg_pid = pid;
+        fg_stopping = 0;
+        strlcpy_safe(fg_name, base_name(path), sizeof fg_name);
+        out_escape = out_rewind = 0;
+        fg_timer = easyui.settimer(20, fg_poll);
+        return;
+    }
+    outc("[", color_dim);
+    uint32_t saved = out_color;
+    out_color = color_dim;
+    out_u64((uint64_t)pid);
+    out("] ");
+    out(base_name(path));
+    out(" started\n");
+    out_color = saved;
+    for (int i = 0; i < MAX_BACKGROUND; i++) {
+        if (background[i].pid) continue;
+        background[i].pid = pid;
+        strlcpy_safe(background[i].name, base_name(path), sizeof background[i].name);
+        if (!background_timer) background_timer = easyui.settimer(500, background_poll);
+        break;
+    }
 }
 
 static void cmd_run(int argc, char** argv) {
-    if (argc < 2) { error_line("run", "usage: run <program> [arguments]"); return; }
+    if (argc < 2) { error_line("run", "usage: run <program> [arguments] [&]"); return; }
     char path[PATH_MAX_];
     if (!find_program(argv[1], path, sizeof path)) { error_line("run", "no such program"); return; }
-    start_program(path, argc - 2, argv + 2);
+    start_program(path, argc - 2, argv + 2, run_in_background);
 }
 
 /* Opens a picture or video in its app: video <file.vid>, img <file.img>. */
@@ -807,11 +998,28 @@ static void open_media(const char* command, const char* program, const char* ext
     char path[PATH_MAX_];
     if (!find_program(program, path, sizeof path)) { error_line(command, "the app is not installed"); return; }
     char* args[1] = {file};
-    start_program(path, 1, args);
+    start_program(path, 1, args, 1);     /* an app window: the prompt stays */
 }
 
 static void cmd_video(int argc, char** argv) { open_media("video", "mos_video", ".vid", argc, argv); }
 static void cmd_img(int argc, char** argv) { open_media("img", "mos_photos", ".img", argc, argv); }
+
+/* popup <kind> <title> [text]: a message window on the desktop. */
+static void cmd_popup(int argc, char** argv) {
+    static const char* const kinds[] = {"message", "warning", "error", "crash"};
+    int kind = -1;
+    for (int i = 0; argc > 1 && i < 4; i++) if (!strcmp(argv[1], kinds[i])) kind = i;
+    if (kind < 0 || argc < 3) {
+        error_line("popup", "usage: popup message|warning|error|crash <title> [text]");
+        return;
+    }
+    char text[INPUT_MAX] = "";
+    for (int i = 3; i < argc; i++) {
+        if (i > 3) str_append(text, sizeof text, " ");
+        str_append(text, sizeof text, argv[i]);
+    }
+    if (mos_popup(kind, argv[2], text) <= 0) error_line("popup", "could not show it");
+}
 
 static void cmd_programs(int argc, char** argv) {
     (void)argc; (void)argv;
@@ -1154,7 +1362,8 @@ static const command_t commands[] = {
     {"ifconfig", cmd_ifconfig, "network address"},
     {"resolve", cmd_resolve, "<host>  look up an address"},
     {"wget", cmd_wget, "<http://...> [file]  fetch a page"},
-    {"run", cmd_run, "<program> [args]  start a program"},
+    {"run", cmd_run, "<program> [args] [&]  run a program (Ctrl+C ends it; & just starts it)"},
+    {"popup", cmd_popup, "message|warning|error|crash <title> [text]  show a pop-up"},
     {"video", cmd_video, "<file.vid>  play a video"},
     {"img", cmd_img, "<file.img>  show a picture"},
     {"root", cmd_root, "<command>  run a kernel command (asks for your password, or y/N)"},
@@ -1181,7 +1390,7 @@ static const char* const kernel_only[] = {
     "installpkg", "pkg", "pkginfo", "importmusic", "chgres", "kbrlayout",
     "trace_on", "trace_off", "trace_stack", "testwrite", "memsize", "gpu",
     "services", "cpu", "diskusage", "lsroot", "listroot", "verifyfile",
-    "meta", "mdr", "sleep",
+    "meta", "mdr", "sleep", "crashes",
 };
 
 static void cmd_help(int argc, char** argv) {
@@ -1193,7 +1402,8 @@ static void cmd_help(int argc, char** argv) {
         out(commands[i].usage);
         out("\n");
     }
-    outc("Anything else is started as a program from 0:/programs or this folder.\n",
+    outc("Anything else is run as a program from 0:/programs or this folder: its output\n"
+         "appears here and Ctrl+C ends it. End the line with & to just start it.\n",
          color_dim);
 }
 
@@ -1229,6 +1439,11 @@ static void execute(const char* typed) {
     char line[INPUT_MAX];
     strlcpy_safe(line, typed, sizeof line);
     char* argv[MAX_ARGS];
+    /* A trailing & (not inside quotes: a quote would follow it). */
+    size_t end = strlen(line);
+    while (end && line[end - 1] == ' ') end--;
+    run_in_background = end > 0 && line[end - 1] == '&';
+    if (run_in_background) line[end - 1] = '\0';
     int argc = split_args(line, argv);
     if (!argc) return;
     if (history_count == 0 || strcmp(history[history_count - 1], typed)) {
@@ -1260,7 +1475,7 @@ static void execute(const char* typed) {
     }
     char path[PATH_MAX_];
     if (find_program(argv[0], path, sizeof path)) {
-        start_program(path, argc - 1, argv + 1);
+        start_program(path, argc - 1, argv + 1, run_in_background);
         return;
     }
     error_line(argv[0], "unknown command (type help)");
@@ -1335,6 +1550,11 @@ static void on_key(int v) {
         }
         return;
     }
+    if (fg_pid && ctrl && key == K_C) {
+        scroll_back = 0;
+        fg_stop();
+        return;
+    }
     int visible = (easyui.getheight(canvas) - 2 * PAD) / LH - 1;
     int page = visible > 1 ? visible - 1 : 1;
     /* Scrolling keys never touch the line being typed. */
@@ -1350,6 +1570,7 @@ static void on_key(int v) {
         easyui.redraw();
         return;
     }
+    if (fg_pid) return;              /* the prompt is back when it ends */
     if (ctrl) {
         if (key == K_L) cmd_clear(0, NULL);
         else if (key == K_C) {
@@ -1542,7 +1763,12 @@ static void on_draw(int v) {
     } else if (root_running) {
         strlcpy_safe(prompt, "(running in the kernel - Ctrl+C stops waiting)",
                      sizeof prompt);
+    } else if (fg_pid) {
+        strlcpy_safe(prompt, "(", sizeof prompt);
+        str_append(prompt, sizeof prompt, fg_name);
+        str_append(prompt, sizeof prompt, " is running - Ctrl+C ends it)");
     }
+    int busy = root_running || fg_pid != 0;
     int prompt_w = easyui.textwidth(prompt, TS);
     int rows = (ch - 2 * PAD) / LH;
     int max_scroll = line_count + 1 - rows;
@@ -1557,16 +1783,16 @@ static void on_draw(int v) {
     }
     if (scroll_back == 0 && y + LH <= cy + ch) {
         easyui.drawtext(cx + PAD, y, prompt,
-                        root_running ? color_dim : color_prompt, TS);
+                        busy ? color_dim : color_prompt, TS);
         /* Show the end of a line too long for the window; nothing of a
          * password. */
-        const char* shown = password_mode == 1 || root_running ? "" : input;
+        const char* shown = password_mode == 1 || busy ? "" : input;
         int room = cw - 2 * PAD - prompt_w - 6;
         while (*shown && easyui.textwidth(shown, TS) > room) shown++;
         easyui.drawtext(cx + PAD + prompt_w, y, shown, color_text, TS);
-        if (caret_on) {
+        if (caret_on && !fg_pid) {
             char before[INPUT_MAX];
-            int k = password_mode == 1 || root_running ? 0
+            int k = password_mode == 1 || busy ? 0
                   : input_caret - (int)(shown - input);
             if (k < 0) k = 0;
             memcpy(before, shown, (size_t)k);
@@ -1596,7 +1822,13 @@ static void on_resize(int w) {
     easyui.setsize(canvas, easyui.width(), easyui.height());
     easyui.redraw();
 }
-static void on_close(int v) { (void)v; easyui.quit(); }
+/* Closing the window ends the program running in it, not the ones started
+ * with `&`. */
+static void on_close(int v) {
+    (void)v;
+    if (fg_pid) mos_task_end((uint64_t)fg_pid);
+    easyui.quit();
+}
 
 int main(int argc, char** argv) {
     lines = (line_t*)malloc(sizeof(line_t) * MAX_LINES);
