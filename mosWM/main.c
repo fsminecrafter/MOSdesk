@@ -136,6 +136,7 @@ typedef struct {
     bool icon_checked;
     bool has_icon;
     bool announced;
+    uint32_t read_failures;         /* refresh_frame() in a row */
     /* Where, and with which frame, the window was last drawn in the scene. */
     int32_t drawn_x;
     int32_t drawn_y;
@@ -1473,7 +1474,8 @@ static bool app_label(char* output, size_t capacity, const char* run_name) {
 
 static void add_desktop_app(const char* path, const char* run_name) {
     if (desktop_app_count >= MAX_DESKTOP_APPS ||
-        !is_run_name(run_name) || !strcmp(run_name, "mosWM.run"))
+        !is_run_name(run_name) || !strcmp(run_name, "mosWM.run") ||
+        !strcmp(run_name, "mos_dialog.run"))      /* pop-ups, not an app */
         return;
     desktop_app_t* app = &desktop_apps[desktop_app_count];
     size_t path_length = strlen(path);
@@ -3247,6 +3249,19 @@ static bool is_code_name(const char* name) {
     return !strcmp(base, "Makefile") || !strcmp(base, "makefile");
 }
 
+/* A pop-up window (mos_dialog.run): message, warning, error or crash. The
+ * unused trailing arguments may be NULL. */
+#define POPUP_PROGRAM "0:/programs/mos_dialog.run"
+static bool show_popup(const char* kind, const char* title, const char* text,
+                       const char* details, const char* program) {
+    const char* arguments[5] = {kind, title, text ? text : "",
+                                details ? details : "",
+                                program ? program : ""};
+    return (int64_t)mos_syscall3(SYS_EXEC,
+        (uint64_t)(uintptr_t)POPUP_PROGRAM,
+        (uint64_t)(uintptr_t)arguments, program ? 5u : details ? 4u : 3u) >= 0;
+}
+
 /* Starts an installed program with one path argument. */
 static bool run_with_path(const char* program, const char* path,
                           const char* what) {
@@ -3258,12 +3273,129 @@ static bool run_with_path(const char* program, const char* path,
     size_t used = strlen(message);
     size_t n = strlen(what);
     if (used + n < sizeof(message)) memcpy(message + used, what, n + 1u);
-    browser_note(message, true);
+    if (!show_popup("error", message, path, NULL, NULL))
+        browser_note(message, true);
     return false;
 }
 
-/* Reports a problem opening something, in Files or on the panel. */
+#ifdef SYS_TASK_CRASHES
+static uint64_t crash_seen;              /* the newest crash already handled */
+static uint32_t crash_poll_frames;
+/* What was reported last: a program that keeps crashing (a service that is
+ * started again and again) gets one pop-up every ten seconds, not a pile. */
+static char crash_last_name[64];
+static uint64_t crash_last_ms;
+
+static uint32_t read_crashes(syscall_crash_info_t* list, uint32_t max) {
+    int64_t count = (int64_t)mos_syscall3(SYS_TASK, SYS_TASK_CRASHES,
+        (uint64_t)(uintptr_t)list, max);
+    return count > 0 ? (uint32_t)count : 0u;
+}
+
+static void put_hex(char* output, uint64_t value) {
+    static const char digits[] = "0123456789abcdef";
+    int shift = 60;
+    while (shift > 0 && !((value >> shift) & 15u)) shift -= 4;
+    *output++ = '0';
+    *output++ = 'x';
+    for (; shift >= 0; shift -= 4) *output++ = digits[(value >> shift) & 15u];
+    *output = '\0';
+}
+
+static void report_crash(const syscall_crash_info_t* crash) {
+    char path[64];
+    size_t n = 0;
+    while (n + 1u < sizeof(path) && crash->name[n]) {
+        path[n] = crash->name[n];
+        n++;
+    }
+    path[n] = '\0';
+    const char* file = path_name(path);
+    if (!strcmp(file, "mos_dialog.run")) return;
+    uint64_t now = mos_syscall1(SYS_UPTIME, 0);
+    if (crash_last_ms && !strcmp(crash_last_name, path) &&
+        now - crash_last_ms < 10000u)
+        return;
+    memcpy(crash_last_name, path, n + 1u);
+    crash_last_ms = now;
+
+    char name[48], title[80], details[160], number[24];
+    if (!app_label(name, sizeof(name), file)) {
+        n = strlen(file);
+        if (n >= sizeof(name)) n = sizeof(name) - 1u;
+        memcpy(name, file, n);
+        name[n] = '\0';
+    }
+    strcpy(title, name);
+    strcpy(title + strlen(title), " has crashed");
+    const char* text;
+    switch (crash->vector) {
+        case 0: text = "It divided a number by zero and had to be closed."; break;
+        case 6: text = "It ran into an invalid instruction and had to be closed."; break;
+        case 13: text = "It did something programs may not do (general protection "
+                        "fault) and had to be closed."; break;
+        case 14: text = crash->fault_address < 4096u
+                     ? "It used memory through an empty (null) pointer and had to be closed."
+                     : "It used memory that is not its own and had to be closed."; break;
+        default: text = "The processor stopped it with an exception and it had to be closed.";
+    }
+    strcpy(details, "At ");
+    if (crash->flags & SYS_CRASH_IN_PROGRAM) {
+        strcpy(details, "At offset ");
+        put_hex(number, crash->offset);
+    } else {
+        strcpy(details, "At address ");
+        put_hex(number, crash->rip);
+    }
+    strcpy(details + strlen(details), number);
+    if (crash->vector == 14) {
+        strcpy(details + strlen(details), ", using address ");
+        put_hex(number, crash->fault_address);
+        strcpy(details + strlen(details), number);
+    }
+    strcpy(details + strlen(details), "\n'root crashes' in Terminal lists the last crashes.");
+    /* "Open again" needs the whole path: longer names are cut short. */
+    bool whole = strlen(crash->name) + 1u < sizeof(crash->name);
+    if (!show_popup("crash", title, text, details, whole ? path : NULL)) {
+        char note[64];
+        n = strlen(title);
+        if (n >= sizeof(note)) n = sizeof(note) - 1u;
+        memcpy(note, title, n);
+        note[n] = '\0';
+        strcpy(status_message, note);
+    }
+}
+
+/* Called once a frame; looks four times a second. */
+static void crash_tick(void) {
+    if (++crash_poll_frames < 15u || auth_state != AUTH_NONE) return;
+    crash_poll_frames = 0;
+    syscall_crash_info_t list[SYS_CRASH_HISTORY];
+    uint32_t count = read_crashes(list, SYS_CRASH_HISTORY);
+    if (!count || list[0].serial <= crash_seen) return;
+    uint32_t shown = 0;
+    for (uint32_t i = count; i-- > 0 && shown < 3u;) {
+        if (list[i].serial <= crash_seen) continue;
+        report_crash(&list[i]);
+        shown++;
+    }
+    crash_seen = list[0].serial;
+}
+
+/* Crashes from before the desktop started are old news. */
+static void crash_init(void) {
+    syscall_crash_info_t newest;
+    if (read_crashes(&newest, 1u)) crash_seen = newest.serial;
+}
+#else
+static void crash_tick(void) {}
+static void crash_init(void) {}
+#endif
+
+/* Reports a problem opening something: a pop-up for an error, else a note
+ * in Files or on the panel. */
 static void open_note(bool in_files, const char* message, bool is_error) {
+    if (is_error && show_popup("error", message, NULL, NULL, NULL)) return;
     if (in_files) {
         browser_note(message, is_error);
     } else {
@@ -3333,8 +3465,7 @@ static void open_file(const char* path, bool executable, bool in_files) {
         return;
     }
     if (is_code_name(name) && fs_exists(MOSDESK_CODE_PATH)) {
-        if (!run_with_path(MOSDESK_CODE_PATH, path, "Code") && !in_files)
-            strcpy(status_message, "Unable to open Code");
+        run_with_path(MOSDESK_CODE_PATH, path, "Code");
         return;
     }
     if (is_text_name(name) && fs_exists(MOSDESK_EDITOR_PATH)) {
@@ -3356,7 +3487,7 @@ static void open_path(click_action_t action, const char* path) {
     } else if (action == CLICK_ACTION_APPLICATION) {
         if ((int64_t)mos_syscall3(SYS_EXEC,
                 (uint64_t)(uintptr_t)path, 0, 0) < 0)
-            strcpy(status_message, "Unable to open desktop application");
+            open_note(false, "Unable to open this application", true);
     } else if (action == CLICK_ACTION_DESKTOP_FILE) {
         bool executable = false;
         for (uint32_t i = 0; i < desktop_file_count; i++)
@@ -10409,6 +10540,28 @@ static void fit_new_window(syscall_window_info_t* info) {
     }
 }
 
+/* Called once a frame: when the window with the keyboard focus goes away (a
+ * pop-up that was closed), the one used before it gets the focus back. */
+#define FOCUS_HISTORY 8u
+static void focus_history_tick(syscall_window_info_t* windows, uint64_t count) {
+    static uint32_t history[FOCUS_HISTORY];     /* newest first */
+    if (!focused_id && history[0]) {
+        for (uint64_t i = 0; i < count; i++)
+            if (windows[i].id == history[0]) return;    /* still there */
+        for (uint32_t h = 1; h < FOCUS_HISTORY && !focused_id; h++)
+            for (uint64_t i = 0; i < count; i++)
+                if (history[h] && windows[i].id == history[h] &&
+                    window_shown(&windows[i]))
+                    focus_window(&windows[i]);
+        if (!focused_id) history[0] = 0;
+    }
+    if (!focused_id || focused_id == history[0]) return;
+    uint32_t at = 0;
+    while (at < FOCUS_HISTORY - 1u && history[at] != focused_id) at++;
+    for (; at > 0; at--) history[at] = history[at - 1u];
+    history[0] = focused_id;
+}
+
 /* Called once a frame: sends the repeats a held key is due. */
 static void key_repeat_tick(void) {
     if (!repeat_key) return;
@@ -10522,6 +10675,7 @@ int main(void) {
         auth_state = AUTH_USERNAME;
     painted_wallpaper_style = UINT32_MAX;
     load_fonts();
+    crash_init();
     syscall_window_info_t windows[MAX_WINDOWS];
     syscall_input_event_t input[32];
     uint64_t frame_due_thirds = mos_syscall1(SYS_UPTIME, 0) * 3u;
@@ -10561,9 +10715,14 @@ int main(void) {
                     focus_window(&windows[i]);
             }
             refresh_window_icon(entry, refresh_icons);
-            if (entry && !refresh_frame(entry, &windows[i]))
+            /* Closed or resized since the list was read: the next frame has
+             * it right. Only a window that keeps failing is worth a word. */
+            if (entry && refresh_frame(entry, &windows[i]))
+                entry->read_failures = 0;
+            else if (entry && ++entry->read_failures == 30u)
                 strcpy(status_message, "Unable to read a window surface");
         }
+        focus_history_tick(windows, count);
         debug_lap(PROFILE_WINDOWS);
 
         uint64_t event_count = mos_input_read(input, 32, 0, NULL);
@@ -10574,6 +10733,7 @@ int main(void) {
             strcpy(status_message, "Input read failed");
         }
         key_repeat_tick();
+        crash_tick();
         debug_lap(PROFILE_INPUT);
         update_cursor_appearance(windows, count);
         update_hover(windows, count);

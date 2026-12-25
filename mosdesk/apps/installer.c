@@ -390,7 +390,7 @@ static void on_repo_add(int value) {
     while (*spec == ' ') spec++;
     if (!*spec) return;
     if (!repo_spec_ok(spec)) {
-        easyui.messagebox("Installer", "Type a Deliver server as host or host:port, for "
+        easyui.alert(EASYUI_ALERT_WARNING, "Installer", "Type a Deliver server as host or host:port, for "
                                        "example 192.168.1.20 or myserver.lan:4242.");
         return;
     }
@@ -473,7 +473,7 @@ static void on_install(int value) {
     if (!d || g_running) return;
 
     if (mos_root_auth(g_username, easyui.gettext(password)) != 0) {
-        easyui.messagebox("Installer", "Wrong password. The installer needs the password "
+        easyui.alert(EASYUI_ALERT_ERROR, "Installer", "Wrong password. The installer needs the password "
                                        "of your MOSdesk account.");
         return;
     }
@@ -481,14 +481,14 @@ static void on_install(int value) {
 
     char command[256];
     if (!build_command(d, command, sizeof command)) {
-        easyui.messagebox("Installer", "Too many apps and repositories for one install "
+        easyui.alert(EASYUI_ALERT_WARNING, "Installer", "Too many apps and repositories for one install "
                                        "command. Untick a repository and try again.");
         return;
     }
 
     g_log[0] = '\0';
     if (mos_root_run(command) != 0) {
-        easyui.messagebox("Installer", "Could not start the install (another root command "
+        easyui.alert(EASYUI_ALERT_ERROR, "Installer", "Could not start the install (another root command "
                                        "may be running).");
         return;
     }
