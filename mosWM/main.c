@@ -2729,6 +2729,16 @@ static void browser_layout_crumbs(int32_t field_x, int32_t field_width) {
     }
 }
 
+/* Files gets its input straight from mosWM, so nothing else reads the events
+ * the kernel queues for its window. Left there they fill the queue, and a
+ * window with a full queue could not lose the focus or be resized. */
+static void browser_drain_events(void) {
+    syscall_window_event_t event;
+    for (uint32_t i = 0; browser_window_id && i < 64u; i++)
+        if (mos_window_next_event(browser_window_id, &event) != SYS_SUCCESS)
+            break;
+}
+
 /* Repaints the Files window only when something it shows has changed. */
 static void browser_render(void) {
     if (!browser_window_id || !browser_pixels) return;
@@ -4708,7 +4718,7 @@ static void post_simple_event(uint32_t id, uint32_t type) {
     syscall_window_event_t event = {.type = type};
     uint64_t result = mos_window_post_event(id, &event);
     if (result == SYS_ERR_BUSY)
-        strcpy(status_message, "Window event queue is full");
+        strcpy(status_message, "The program is not responding");
 }
 
 static bool set_window_mode(const syscall_window_info_t* info,
@@ -10290,7 +10300,7 @@ static void deliver_key(uint8_t key, bool down, uint8_t mods,
     event.reserved[0] = repeat ? 1u : 0u;
     if (mos_window_post_event(focused_id, &event) == SYS_ERR_BUSY) {
         /* A full queue drops repeats quietly; real presses are reported. */
-        if (!repeat) strcpy(status_message, "Window event queue is full");
+        if (!repeat) strcpy(status_message, "The program is not responding");
     }
 }
 
@@ -10352,9 +10362,8 @@ static void route_input(const syscall_input_event_t* input,
                 .mods = input->mods,
                 .time_ms = input->time_ms
             };
-            if (event.y >= 0 &&
-                mos_window_post_event(under->id, &event) != SYS_SUCCESS)
-                strcpy(status_message, "Unable to deliver mouse movement");
+            /* A program that is busy (loading, say) misses some movement. */
+            if (event.y >= 0) mos_window_post_event(under->id, &event);
         }
     } else if (input->type == SYSCALL_INPUT_MOUSE_BUTTON) {
         bool was_down =
@@ -10540,6 +10549,20 @@ static void fit_new_window(syscall_window_info_t* info) {
     }
 }
 
+/* Called once a frame: a message in the corner goes away after a while. */
+#define STATUS_MESSAGE_MS 8000u
+static void status_message_tick(void) {
+    static char shown[sizeof(status_message)];
+    static uint64_t since;
+    uint64_t now = mos_syscall1(SYS_UPTIME, 0);
+    if (strcmp(shown, status_message)) {
+        strcpy(shown, status_message);
+        since = now;
+    } else if (status_message[0] && now - since >= STATUS_MESSAGE_MS) {
+        status_message[0] = '\0';
+    }
+}
+
 /* Called once a frame: when the window with the keyboard focus goes away (a
  * pop-up that was closed), the one used before it gets the focus back. */
 #define FOCUS_HISTORY 8u
@@ -10693,7 +10716,9 @@ int main(void) {
             load_desktop_settings();
         }
         debug_lap(PROFILE_SETTINGS);
+        browser_drain_events();
         browser_render();
+        status_message_tick();
         debug_lap(PROFILE_FILES);
         uint64_t count = mos_window_list(windows, MAX_WINDOWS);
         if (count > MAX_WINDOWS) {
