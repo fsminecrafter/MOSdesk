@@ -44,7 +44,7 @@
 #define SYSCALL_INPUT_MOD_ALT (1u << 2)
 typedef struct { uint32_t title_bar, title_text, close_button, minimize_button, maximize_button,
     close_icon, minimize_icon, maximize_icon, border, content_background; } syscall_window_style_t;
-typedef struct { uint32_t id, frame_version, flags; int32_t x, y; uint32_t width, height;
+typedef struct { uint32_t id, frame_version, flags; int32_t x, y; uint32_t width, height; uint64_t owner_pid;
     char title[SYSCALL_WINDOW_MAX_TITLE]; syscall_window_style_t style; } syscall_window_info_t;
 typedef struct { uint32_t status; char pack[SYSCALL_CURSOR_PACK_PATH_SIZE]; } syscall_cursor_state_t;
 typedef struct { uint32_t width, height, pitch; uint32_t* pixels; } syscall_window_frame_t;

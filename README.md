@@ -20,6 +20,9 @@ https://github.com/user-attachments/assets/f69558d4-2eb4-4ade-a4f1-567f23482287
 - Files has Back/Forward history, a Places sidebar, a clickable path, sortable Name / Kind / Size / Modified columns, type-to-filter, hidden files (Ctrl+H), cut/copy/paste and full keyboard control (arrows, Enter, F2, Delete, Ctrl+T terminal here, Ctrl+E open in Code); source files open in Code ([screenshot](docs/screenshots/files.png))
 - Held keys repeat in every window (mosWM sends the repeats; `SYSCALL_WINDOW_KEY_IS_REPEAT` tells them apart), and AltGr types the layout's third characters (`{ [ ] } \ @` on Nordic keyboards) in the terminal, Code and easyui text fields
 - Windows that open bigger than the screen are shrunk to fit
+- Alt+Tab (Shift reverses) switches between windows, the one used last first; Alt+F4 closes one; the Windows key opens the menu. Typing in the open menu searches all programs, also the command-line ones it does not list; arrows and Enter open one
+- The panel has room for every window: buttons shrink to icons, then the rest go behind a "+N" button. Programs that set no window icon get the one in their `.run` file
+- Settings > Display: resolution (at once in QEMU with 15 seconds to keep it, from the next start on a PC) and scale (100 % or 200 %; automatic from 1800 lines up)
 - The terminal shows what a program prints while it runs, and Ctrl+C cancels it. `&` at the end of a command (`clock &`) only starts it. Closing the terminal window ends the program running in it
 - Message, warning, error and crash pop-ups (`mos_dialog`): programs show them with the SDK's `popup.h`, and `popup <message|warning|error|crash> "Title" text` does in the terminal
 - When a program crashes, a pop-up says what went wrong and offers to open it again
@@ -221,7 +224,7 @@ setup: it asks for a username (creating `0:/users/<username>` with
 sign-in. Choosing no enables automatic
 sign-in; choosing yes sets the desktop password. Password sign-in is a
 MOSdesk desktop gate, not an OS-level account or filesystem security boundary.
-Settings includes Appearance (accent and wallpaper), Mouse, Cursor, Login,
+Settings includes Appearance (accent and wallpaper), Display, Mouse, Cursor, Login,
 Desktop, and Debug pages. Debug switches on an FPS meter and a per-stage
 frame profiler that mosWM draws in the top-right corner of the screen.
 

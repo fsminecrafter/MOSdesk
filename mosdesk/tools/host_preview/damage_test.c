@@ -56,15 +56,21 @@ static void frame(void) {
 
 int main(int argc, char** argv) {
     int steps = argc > 1 ? atoi(argv[1]) : 400;
-    harness_w = 1024;
-    harness_h = 768;
-    mos_graphics_info(&display);
-    size_t bytes = (size_t)display.width * display.height * 4u;
-    canvas = wm_malloc(bytes);
-    wallpaper = wm_malloc(bytes);
-    /* "nolayer" as the third argument runs without the cached desktop. */
-    if (argc <= 3) desktop_layer = wm_malloc(bytes);
+    /* SCALE=2 runs the same desktop at 200 %, MANY=1 with so many windows
+     * that the panel shows icons only. */
+    bool twice = getenv("SCALE") != NULL, many = getenv("MANY") != NULL;
+    harness_w = twice ? 2048 : 1024;
+    harness_h = twice ? 1536 : 768;
+    size_t bytes = (size_t)harness_w * harness_h * 4u;
     load_desktop_settings();
+    desktop_settings.display_scale = twice ? MOSDESK_SCALE_200
+                                           : MOSDESK_SCALE_100;
+    if (!display_open() || display.width != 1024u) return 1;
+    /* "nolayer" as the third argument runs without the cached desktop. */
+    if (argc > 3) {
+        wm_free(desktop_layer);
+        desktop_layer = NULL;
+    }
     load_desktop_apps();
     painted_wallpaper_style = UINT32_MAX;
     load_fonts();
@@ -75,11 +81,11 @@ int main(int argc, char** argv) {
         .maximize_button = 0xFF263945u, .close_icon = 0xFFF4F7F8u,
         .minimize_icon = 0xFFF4F7F8u, .maximize_icon = 0xFFF4F7F8u,
         .border = 0xFF536773u, .content_background = 0xFFF3F5F6u};
-    harness_nwin = 3;
+    harness_nwin = many ? 8 : 3;
     for (int i = 0; i < harness_nwin; i++) {
         syscall_window_info_t info = {
             .id = (uint32_t)i + 1u, .flags = SYSCALL_WINDOW_VISIBLE,
-            .x = 80 + i * 210, .y = 60 + i * 120,
+            .x = 80 + i % 4 * 210, .y = 60 + i % 4 * 120,
             .width = 300u + (uint32_t)i * 60u, .height = 200u, .style = style};
         snprintf(info.title, sizeof(info.title), "Window %d", i + 1);
         harness_windows[i] = info;
@@ -103,8 +109,8 @@ int main(int argc, char** argv) {
             info->y += (int32_t)rng(81u) - 40;
             if (info->x < -200) info->x = -200;
             if (info->y < 0) info->y = 0;
-            if (info->x > (int32_t)harness_w - 40) info->x = (int32_t)harness_w - 40;
-            if (info->y > (int32_t)harness_h - 40) info->y = (int32_t)harness_h - 40;
+            if (info->x > (int32_t)display.width - 40) info->x = (int32_t)display.width - 40;
+            if (info->y > (int32_t)display.height - 40) info->y = (int32_t)display.height - 40;
         } else if (action < 5u) {
             what = "redraw";
             /* Sometimes see-through, as easyui's Liquid look is. */
@@ -135,9 +141,9 @@ int main(int argc, char** argv) {
             if (rng(3u) == 0u) ui_style = getenv("STYLE") ? (uint32_t)atoi(getenv("STYLE")) : rng(3u);
         } else if (action == 8u) {
             what = "pointer";
-            cursor_x = (int32_t)rng(harness_w);
-            cursor_y = rng(2u) ? (int32_t)(harness_h - 1u - rng(48u))
-                               : (int32_t)rng(harness_h);
+            cursor_x = (int32_t)rng(display.width);
+            cursor_y = rng(2u) ? (int32_t)(display.height - 1u - rng(48u))
+                               : (int32_t)rng(display.height);
         } else if (action == 9u) {
             what = "icon hover";
             hover_desktop_icon = rng(desktop_app_count + 3u);
@@ -145,18 +151,32 @@ int main(int argc, char** argv) {
                 hover_desktop_icon = UINT32_MAX;
         } else if (action == 10u) {
             what = "panel hover";
-            hover_taskbar = rng(5u) ? rng(5u) : UINT32_MAX;
+            hover_taskbar = rng(5u) ? rng((uint32_t)harness_nwin + 1u)
+                                    : UINT32_MAX;
+        } else if (action == 11u && rng(3u) == 0u) {
+            what = "switcher";
+            syscall_window_info_t windows[MAX_WINDOWS];
+            uint64_t count = mos_window_list(windows, MAX_WINDOWS);
+            if (switcher_open && rng(3u) == 0u) switcher_open = false;
+            else switcher_step(windows, count, rng(2u) != 0u);
         } else if (action == 11u) {
             what = "start menu";
-            if (rng(3u) == 0u) start_menu_open = !start_menu_open;
+            if (rng(3u) == 0u) launcher_open(!start_menu_open);
+            if (start_menu_open && rng(2u)) {
+                static const char* const typed[] = {"", "s", "set", "zz"};
+                strcpy(launcher_query, typed[rng(4u)]);
+                launcher_query_length = (uint32_t)strlen(launcher_query);
+                launcher_selected = UINT32_MAX;
+                if (rng(2u)) launcher_select(rng(2u) ? 1 : -1);
+            }
             hover_start_row = rng(6u) ? rng(6u) : UINT32_MAX;
         } else if (action == 12u) {
             what = "context menu";
             if (rng(3u) == 0u) {
                 menu_open = false;
             } else {
-                cursor_x = (int32_t)rng(harness_w);
-                cursor_y = (int32_t)rng(harness_h);
+                cursor_x = (int32_t)rng(display.width);
+                cursor_y = (int32_t)rng(display.height);
                 menu_show_for_desktop();
                 menu_hover = rng(5u) ? rng(4u) : UINT32_MAX;
             }
@@ -167,7 +187,7 @@ int main(int argc, char** argv) {
             clock_time.day = 13;
             clock_time.hour = (uint8_t)rng(24u);
             clock_time.minute = (uint8_t)rng(60u);
-        } else if (action == 14u && rng(2u)) {
+        } else if (action == 14u && !many && rng(2u)) {
             /* Windows opening and closing, with every animation. */
             desktop_settings.anim_open = rng(4u);
             desktop_settings.anim_close = rng(4u);
@@ -178,8 +198,8 @@ int main(int argc, char** argv) {
                 what = "open";
                 syscall_window_info_t added = harness_windows[0];
                 added.id = next_id++;
-                added.x = (int32_t)rng(harness_w - 200u);
-                added.y = (int32_t)rng(harness_h - 200u);
+                added.x = (int32_t)rng(display.width - 200u);
+                added.y = (int32_t)rng(display.height - 200u);
                 added.flags = SYSCALL_WINDOW_VISIBLE;
                 harness_add_window(&added, NULL);
                 paint_window(harness_nwin - 1, 0xFF000000u | rng(0x1000000u));
@@ -208,6 +228,10 @@ int main(int argc, char** argv) {
         }
         recent[step % 6] = what;
         harness_uptime_ms += 16u + rng(40u);
+        {
+            syscall_window_info_t windows[MAX_WINDOWS];
+            switcher_tick(windows, mos_window_list(windows, MAX_WINDOWS));
+        }
         frame();
         bool was_partial = !damage_everything && damage_count;
         partial_frames += was_partial;

@@ -23,3 +23,5 @@ for fonts in 1 0; do
   (cd "$S" && "$WORK/damage_test" "${1:-600}")
 done
 (cd "$WORK/run1" && "$WORK/damage_test" "${1:-600}" "" nolayer)
+(cd "$WORK/run1" && STYLE=1 MANY=1 "$WORK/damage_test" "${1:-600}")
+(cd "$WORK/run1" && SCALE=2 "$WORK/damage_test" "${1:-600}")

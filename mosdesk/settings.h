@@ -82,6 +82,10 @@
 #define MOSDESK_ANIM_SPEED_SLOW 0u
 #define MOSDESK_ANIM_SPEED_NORMAL 1u
 #define MOSDESK_ANIM_SPEED_FAST 2u
+/* Settings > Display: how big everything is drawn. */
+#define MOSDESK_SCALE_AUTO 0u       /* 200 % on screens of 1800 lines and up */
+#define MOSDESK_SCALE_100 1u
+#define MOSDESK_SCALE_200 2u
 #define MOSDESK_TIME_DEFAULT_URL \
     "https://timeapi.io/api/v1/time/current/unix_ms"
 
@@ -128,7 +132,19 @@ typedef struct {
     uint32_t anim_interface;
     uint32_t anim_speed;
     uint32_t window_background;         /* MOSDESK_WINDOW_BG_* */
+    uint32_t display_scale;             /* MOSDESK_SCALE_* */
+    /* Settings asks mosWM, which owns the screen, for a resolution (0 x 0:
+     * the screen's own). mosWM acts when the number changes. */
+    uint32_t display_request;
+    uint32_t display_request_width;
+    uint32_t display_request_height;
 } mosdesk_settings_t;
+
+/* The layout before the display scale: a file of this size is the leading
+ * part of mosdesk_settings_t. */
+typedef struct {
+    uint8_t leading[offsetof(mosdesk_settings_t, display_scale)];
+} mosdesk_settings_v11_t;
 
 /* The layout before the window background setting: a file of this size is
  * the leading part of mosdesk_settings_t. */
@@ -454,8 +470,10 @@ static inline mosdesk_settings_t mosdesk_settings_load(void) {
                 (uintptr_t)&settings, sizeof(settings)) !=
             (long)sizeof(settings))
             settings = mosdesk_settings_default();
-    } else if (size == (long)sizeof(mosdesk_settings_v10_t)) {
-        /* v10 is the leading part; the window background follows the style. */
+    } else if (size == (long)sizeof(mosdesk_settings_v11_t) ||
+               size == (long)sizeof(mosdesk_settings_v10_t)) {
+        /* v11 and v10 are the leading part; the scale is automatic and the
+         * window background follows the style. */
         if ((long)MOSDESK_SYSCALL(SYS_READ, (uintptr_t)fd,
                 (uintptr_t)&settings, (uint64_t)size) != size)
             settings = mosdesk_settings_default();
@@ -628,6 +646,8 @@ static inline mosdesk_settings_t mosdesk_settings_load(void) {
         mosdesk_settings_anim_defaults(&settings);
     if (settings.window_background > MOSDESK_WINDOW_BG_GLASS)
         settings.window_background = MOSDESK_WINDOW_BG_THEME;
+    if (settings.display_scale > MOSDESK_SCALE_200)
+        settings.display_scale = MOSDESK_SCALE_AUTO;
     /* An unusable name is asked for again rather than used as a path. */
     if (!mosdesk_username_valid(settings.username))
         settings.username[0] = '\0';
@@ -666,6 +686,17 @@ static inline bool mosdesk_settings_save(const mosdesk_settings_t* settings) {
         (uintptr_t)settings, sizeof(*settings));
     MOSDESK_SYSCALL(SYS_CLOSE, (uintptr_t)fd, 0, 0);
     return written == (long)sizeof(*settings);
+}
+
+/* ---------------------------------------------------------------- display */
+
+/* 1 or 2: how many screen pixels one of the desktop's is wide. 200 % only
+ * where at least 800 x 540 are left to work with. */
+static inline uint32_t mosdesk_display_scale(uint32_t setting, uint32_t width,
+                                             uint32_t height) {
+    if (setting == MOSDESK_SCALE_100 || width < 1600u || height < 1080u)
+        return 1u;
+    return setting == MOSDESK_SCALE_200 || height >= 1800u ? 2u : 1u;
 }
 
 /* ------------------------------------------------------------ clock & date */

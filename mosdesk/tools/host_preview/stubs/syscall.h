@@ -67,3 +67,48 @@ typedef struct {
     char driver[24];
     char outputs[SYSCALL_AUDIO_MAX_OUTPUTS][SYSCALL_AUDIO_OUTPUT_NAME];
 } syscall_audio_mixer_t;
+
+/* --- the displays (copied from the SDK) --- */
+#define SYS_DISPLAY 58
+#define SYS_DISPLAY_COUNT 1u
+#define SYS_DISPLAY_INFO  2u
+#define SYS_DISPLAY_MODES 3u
+#define SYS_DISPLAY_SET   4u
+
+#define SYS_DISPLAY_SET_NOW   (1u << 0)  // switch now (SYS_DISPLAY_CAN_SWITCH); the window
+                                         // manager then reads SYS_GRAPHICS_INFO again
+#define SYS_DISPLAY_SET_SAVE  (1u << 1)  // keep it for the next starts (SYS_DISPLAY_CAN_SAVE)
+#define SYS_DISPLAY_SET_TRIAL (1u << 2)  // with SAVE: only for the next start, unless that one
+                                         // saves it again (SYS_DISPLAY_ON_TRIAL)
+
+#define SYS_DISPLAY_CAN_SWITCH (1u << 0)
+#define SYS_DISPLAY_CAN_SAVE   (1u << 1)
+#define SYS_DISPLAY_ON_TRIAL   (1u << 2)  // this start tries wanted_width x wanted_height: ask
+                                          // the user, and SAVE it if they want to keep it
+
+#define SYS_DISPLAY_MODE_CURRENT   (1u << 0)
+#define SYS_DISPLAY_MODE_PREFERRED (1u << 1)  // the screen's own, as far as it is known
+
+typedef struct {
+    uint32_t width;
+    uint32_t height;
+    uint32_t refresh_mhz;      // thousandths of a hertz, 0 = not known
+    uint32_t flags;            // SYS_DISPLAY_MODE_*
+} syscall_display_mode_t;
+
+typedef struct {
+    uint32_t size;             // sizeof(syscall_display_info_t)
+    uint32_t flags;            // SYS_DISPLAY_CAN_* | SYS_DISPLAY_ON_TRIAL
+    uint32_t width;            // now
+    uint32_t height;
+    uint32_t refresh_mhz;      // 0 = not known
+    uint32_t saved_width;      // for the next starts, 0 = the screen's own
+    uint32_t saved_height;
+    uint32_t wanted_width;     // ON_TRIAL: what this start asked for (compare with width)
+    uint32_t wanted_height;
+    int32_t  x;                // where it is on the desktop (0, 0 with one display)
+    int32_t  y;
+    uint32_t reserved[5];
+    char     name[32];         // the screen's name, "" = not known
+    char     adapter[64];      // the graphics card
+} syscall_display_info_t;
