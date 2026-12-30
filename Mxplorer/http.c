@@ -221,14 +221,15 @@ static uint32_t lookup_host(const char* host, long start, uint32_t timeout_ms) {
     }
 }
 
-static long connect_host(int use_tls, uint32_t ip, uint16_t port, const char* host,
-                         long start, uint32_t timeout_ms) {
+static long connect_host(int use_tls, int insecure, uint32_t ip, uint16_t port,
+                         const char* host, long start, uint32_t timeout_ms, int* cert_error) {
     for (;;) {
         long left = (long)timeout_ms - (mos_uptime() - start);
         if (left <= 0) return 0;
         uint32_t cap = use_tls ? 15000u : 5000u;
         uint32_t t = left > (long)cap ? cap : (uint32_t)left;
-        long c = use_tls ? mos_tls13_connect(ip, port, host, t) : mos_tcp_connect(ip, port, t);
+        long c = use_tls ? mos_tls13_open(ip, port, host, t, insecure != 0, cert_error)
+                         : mos_tcp_connect(ip, port, t);
         if (!net_busy(c)) return c;
         mos_sleep(HTTP_BUSY_RETRY_MS);
     }
@@ -540,11 +541,6 @@ static int http_get_once(http_ctx* c, const char* url, char* body, size_t body_c
         set_error(error, error_capacity, "Not enough memory for this download.");
         return 0;
     }
-    if (use_tls && !allow_insecure_tls) {
-        set_error(error, error_capacity,
-                  "Unsafe HTTPS is disabled. Enable it in Settings to continue.");
-        return 0;
-    }
     if (!mos_net_is_up()) {
         set_error(error, error_capacity,
                   "Network is unavailable; connect a network adapter and run dhcp.");
@@ -558,10 +554,17 @@ static int http_get_once(http_ctx* c, const char* url, char* body, size_t body_c
         set_error(error, error_capacity, "DNS lookup failed for this host.");
         return 0;
     }
-    long connection = connect_host(use_tls, ip, port, host, request_start, timeout_ms);
+    int cert_error = 0;
+    long connection = connect_host(use_tls, allow_insecure_tls, ip, port, host, request_start,
+                                   timeout_ms, &cert_error);
+    if (connection == (long)SYS_ERR_CERT) {
+        if (info) info->cert_error = cert_error;
+        set_error(error, error_capacity, mos_tls13_cert_error_text(cert_error));
+        return 0;
+    }
     if (connection <= 0) {
         set_error(error, error_capacity,
-                  use_tls ? "HTTPS TLS 1.3 handshake failed."
+                  use_tls ? "No secure connection: the site may not support TLS 1.3."
                           : "Could not connect to the HTTP server.");
         return 0;
     }

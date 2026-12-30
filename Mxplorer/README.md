@@ -60,12 +60,14 @@ layout engine and JavaScript interpreter.
   with line numbers and highlighting; Performance timings and memory.
 
 Settings live in `0:/data/mxplorer-settings.txt` and
-`0:/data/mxplorer-homepage.txt`. Unsafe HTTPS stays off by default and lasts
-only for the session: the kernel's TLS 1.3 client does not verify
-certificates, so never use it for private data.
+`0:/data/mxplorer-homepage.txt`. HTTPS sites must prove who they are: the kernel checks the
+certificate (trusted issuer, host name, dates) and the server's signature. If
+that fails, a page says why and nothing is loaded. "Unsafe HTTPS" in the
+privacy settings skips these checks until Mxplorer closes, for tests only;
+pages loaded that way are not cached. Revoked certificates are not noticed.
 
 Not supported yet: WebP/SVG pictures, `<audio>`, canvas, web fonts, WebSockets, POST
-requests (forms are sent as GET), certificate checks. Switching tabs reloads
+requests (forms are sent as GET). Switching tabs reloads
 the page from its cache, so script state is not kept.
 
 ## Modules

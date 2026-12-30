@@ -277,8 +277,9 @@ static void draw_toolbar(const mx_ui_state_t* s, const mx_canvas_t* c) {
     if (focused) {
         mx_icon(c, MX_ICON_SEARCH, 20, bx + 12, cy - 10, t->muted);
     } else if (kind == 2) {
-        mx_icon(c, s->allow_insecure_tls ? MX_ICON_LOCK_OPEN : MX_ICON_LOCK, 20, bx + 12, cy - 10,
-                t->warning);
+        int unsafe = s->allow_insecure_tls || tab->error == MX_PAGE_ERROR_CERTIFICATE;
+        mx_icon(c, unsafe ? MX_ICON_LOCK_OPEN : MX_ICON_LOCK, 20, bx + 12, cy - 10,
+                unsafe ? t->warning : t->muted);
     } else if (kind == 1) {
         mx_icon(c, MX_ICON_INFO, 20, bx + 12, cy - 10, t->muted);
         mx_text(c, bx + 38, cy - 8, "Not secure", (size_t)-1, t->muted, 12, MX_TEXT_MEDIUM);
@@ -404,8 +405,7 @@ static void error_buttons(const mx_ui_state_t* s, int* x0, int* y0, int* w0, int
     *y0 = cy + 96;
     *w0 = text_w("Try again", 14, MX_TEXT_MEDIUM) + 40;
     *x0 = col_x;
-    const mx_browser_tab_t* tab = &s->tabs[s->active_tab];
-    *count = tab->error == MX_PAGE_ERROR_HTTPS_OFF ? 2 : 1;
+    *count = 1;     /* no way around a bad certificate here, on purpose */
     *w1 = text_w("Open privacy settings", 14, MX_TEXT_MEDIUM) + 40;
     *x1 = *x0 + *w0 + 12;
 }
@@ -434,10 +434,10 @@ void mx_ui_draw_error(const mx_ui_state_t* s) {
         title = "You're offline";
         hint = "Connect a network adapter and run dhcp, then try again.";
         break;
-    case MX_PAGE_ERROR_HTTPS_OFF:
-        icon = MX_ICON_LOCK;
-        title = "Secure sites are turned off";
-        hint = "HTTPS needs \"Unsafe HTTPS\" in privacy settings. Certificates are not verified.";
+    case MX_PAGE_ERROR_CERTIFICATE:
+        icon = MX_ICON_LOCK_OPEN;
+        title = "This site can't prove who it is";
+        hint = "Someone may be posing as it, so nothing was sent or loaded.";
         break;
     default:
         break;
@@ -551,7 +551,7 @@ static int settings_layout(const mx_ui_state_t* s, settings_row_t* rows, int cap
         ROW(-1, ROW_HEADER, cx, y, cw, 30, "Security", NULL, 0, 0);
         y += 40;
         ROW(MX_SET_UNSAFE_HTTPS, ROW_TOGGLE, cx, y, cw, 64, "Unsafe HTTPS",
-            "TLS 1.3 without certificate checks. Never enter passwords or private data",
+            "Skip certificate checks until Mxplorer closes. Anyone can then pose as a site",
             s->allow_insecure_tls, 0);
         y += 64;
         ROW(MX_SET_CLEAR_DATA, ROW_BUTTON, cx, y, cw, 64, "Clear browsing data",
@@ -585,7 +585,7 @@ static int settings_layout(const mx_ui_state_t* s, settings_row_t* rows, int cap
         y += 56;
         ROW(-1, ROW_INFO, cx, y, cw, 56, "JavaScript", "ES2020 interpreter with DOM, events, timers, fetch and modules", 0, 0);
         y += 56;
-        ROW(-1, ROW_INFO, cx, y, cw, 56, "Not yet supported", "WebP and SVG pictures, canvas, WebSockets, certificate checks", 0, 0);
+        ROW(-1, ROW_INFO, cx, y, cw, 56, "Not yet supported", "WebP and SVG pictures, canvas, WebSockets, certificate revocation", 0, 0);
         y += 56;
         ROW(-1, ROW_INFO, cx, y, cw, 56, "Fonts and icons",
             "Inter and Roboto Mono (OFL), Material Symbols by Google (Apache 2.0)", 0, 0);

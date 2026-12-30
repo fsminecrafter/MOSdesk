@@ -21,7 +21,8 @@
 #define CACHE_DIR "0:/data/mxcache"
 #define CACHE_INDEX CACHE_DIR "/index.dat"
 #define CACHE_MAX_ENTRIES 1024u
-#define CACHE_MAGIC 0x3143584Du        /* "MXC1" */
+#define CACHE_MAGIC 0x3243584Du        /* "MXC2" */
+#define CACHE_MAGIC_UNCHECKED 0x3143584Du  /* "MXC1": saved before HTTPS was checked */
 #define CACHE_WRITE_CHUNK 65536u
 
 typedef struct {
@@ -176,6 +177,8 @@ static void body_path(uint64_t key, char* out, size_t capacity) {
     mx_append(out, capacity, ".bin");
 }
 
+static void drop(entry_t* e);
+
 static void load_index(void) {
     if (loaded) return;
     loaded = 1;
@@ -190,10 +193,12 @@ static void load_index(void) {
         memcpy(&magic, d, 4);
         memcpy(&count, d + 4, 4);
         memcpy(&tick, d + 8, 8);
-        if (magic == CACHE_MAGIC && count <= CACHE_MAX_ENTRIES && n >= 16u + count * sizeof(entry_t)) {
+        if ((magic == CACHE_MAGIC || magic == CACHE_MAGIC_UNCHECKED) && count <= CACHE_MAX_ENTRIES && n >= 16u + count * sizeof(entry_t)) {
             memcpy(entries, d + 16, count * sizeof(entry_t));
             entry_count = count;
             for (uint32_t i = 0; i < count; i++) used_bytes += entries[i].size;
+            if (magic == CACHE_MAGIC_UNCHECKED)
+                while (entry_count) drop(&entries[entry_count - 1]);
         }
     }
     free(d);
@@ -388,7 +393,10 @@ int mx_cache_get(const char* url, char* body, size_t body_capacity, size_t* body
     mx_http_info_t local;
     if (!info) info = &local;
     *how = MX_CACHE_NETWORK;
-    if (!limit_mb || !cacheable_url(url))
+    /* With unsafe HTTPS anybody could have written the answer. It must not be
+     * kept, or it would come back as a trusted page once checks are on. */
+    int unchecked = allow_insecure_tls && !strncmp(url, "https://", 8);
+    if (!limit_mb || !cacheable_url(url) || unchecked)
         return mx_http_get(url, body, body_capacity, body_length, allow_insecure_tls, error,
                            error_capacity, info);
     uint64_t key = key_of(url);
@@ -441,7 +449,8 @@ int mx_cache_get(const char* url, char* body, size_t body_capacity, size_t* body
         e = find(key);
     }
     if (!ok) {
-        int offline = e && read_body(e, body, body_capacity, body_length);
+        /* An impostor is not an outage: say so instead of showing old data. */
+        int offline = !info->cert_error && e && read_body(e, body, body_capacity, body_length);
         if (offline) {
             fill_info(e, url, info);
             *how = MX_CACHE_OFFLINE;
