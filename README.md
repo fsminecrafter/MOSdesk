@@ -22,7 +22,10 @@ https://github.com/user-attachments/assets/f69558d4-2eb4-4ade-a4f1-567f23482287
 - Windows that open bigger than the screen are shrunk to fit
 - Alt+Tab (Shift reverses) switches between windows, the one used last first; Alt+F4 closes one; the Windows key opens the menu. Typing in the open menu searches all programs, also the command-line ones it does not list; arrows and Enter open one
 - The panel has room for every window: buttons shrink to icons, then the rest go behind a "+N" button. Programs that set no window icon get the one in their `.run` file
-- Settings > Display: resolution (at once in QEMU with 15 seconds to keep it, from the next start on a PC) and scale (100 % or 200 %; automatic from 1800 lines up)
+- All built-in apps share one look: a toolbar, a start page that says what the app opens and lists files it finds, file dialogs, the theme's colours and smooth text
+- One clipboard for text: easyui text fields, Edit, Code, the Terminal and Mxplorer's address bar copy to and paste from it; copying something in Files also puts its path there. In the Terminal, drag over text to select it: Ctrl+C then copies (without a selection it still cancels), Ctrl+V pastes one line and never runs it
+- Open programs that nobody uses cost next to no processor time: they sleep until something happens
+- Settings > Display: resolution, in a drop-down list (at once in QEMU with 15 seconds to keep it, from the next start on a PC) and scale (100 % or 200 %; automatic from 1800 lines up)
 - The terminal shows what a program prints while it runs, and Ctrl+C cancels it. `&` at the end of a command (`clock &`) only starts it. Closing the terminal window ends the program running in it
 - Message, warning, error and crash pop-ups (`mos_dialog`): programs show them with the SDK's `popup.h`, and `popup <message|warning|error|crash> "Title" text` does in the terminal
 - When a program crashes, a pop-up says what went wrong and offers to open it again
@@ -79,14 +82,14 @@ installed into `0:/programs` with a `mos_` prefix:
 | Source | Built as | What it is |
 | --- | --- | --- |
 | `mosdesk/apps/calc.c` | `0:/programs/mos_calc.run` | Calculator (easyui): whole calculations like `1+3+5/4` with the usual order of operations; make the window bigger for scientific keys (trig, logs, powers, roots, factorials) |
-| `mosdesk/apps/clock.c` | `0:/programs/mos_clock.run` | Analogue clock |
+| `mosdesk/apps/clock.c` | `0:/programs/mos_clock.run` | Clock with the date, and a stopwatch |
 | `mosdesk/apps/code/` | `0:/programs/mos_code.run` | Code editor (easyui), a small VS Code: tabs, folder sidebar, syntax colours (C/C++, Python, shell, Lua, JavaScript/JSON, Markdown, Makefile), find/replace, auto-indent, undo; run as `mos_code.run [file-or-folder ...]`; uses the bundled JetBrains Mono font ([screenshot](docs/screenshots/code.png)) |
 | `mosdesk/apps/cube.c` | `0:/programs/mos_cube.run` | 3D cube with FarcadeGL: built-in lighting or an FGSL shader (L / S keys) |
-| `mosdesk/apps/edit.c` | `0:/programs/mos_edit.run` | Text editor |
+| `mosdesk/apps/edit.c` | `0:/programs/mos_edit.run` | Text editor with file dialogs, find and replace, undo; asks before it drops your changes |
 | `mosdesk/apps/golf.c` | `0:/programs/mos_golf.run` | Mini golf |
 | `mosdesk/apps/installer.c` | `0:/programs/mos_installer.run` | Installs Minimal-OS on a disk (easyui) |
-| `mosdesk/apps/paint.c` | `0:/programs/mos_paint.run` | Paint with the mouse |
-| `mosdesk/apps/snake.c` | `0:/programs/mos_snake.run` | Snake (arrow keys) |
+| `mosdesk/apps/paint.c` | `0:/programs/mos_paint.run` | Paint: brushes, colours, fill, undo; opens and saves pictures |
+| `mosdesk/apps/snake.c` | `0:/programs/mos_snake.run` | Snake (arrow keys, Space starts and pauses), keeps the best score |
 
 To add an app, drop `<name>.c` (or a `<name>/` folder with a `main.c`) into
 `mosdesk/apps/` and run `./mosdesk/build.sh`. For each app the build runs the

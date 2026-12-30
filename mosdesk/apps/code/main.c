@@ -186,7 +186,7 @@ static int ntabs, cur;
 static Doc* D;                                    /* the document being edited: tabs[cur] */
 static int untitledCount;
 
-static char* clipbuf; static int clipLen, clipLine, clipCap;
+static char* clipbuf; static int clipLen, clipLine, clipCap; static uint64_t clipSeen;
 /* keeps a copy of `n` bytes for Ctrl+V (the buffer grows as needed) */
 static int clip_store(const char* data, int n) {
     if (n + 2 > clipCap) {
@@ -195,6 +195,20 @@ static int clip_store(const char* data, int n) {
         clipbuf = p; clipCap = nc;
     }
     memcpy(clipbuf, data, (size_t)n); clipLen = n; return 1;
+}
+/* The clipboard is shared with every program: what was copied here goes out,
+ * and before pasting what another program copied comes in. */
+static void clip_share(void) {
+    mos_clipboard_set_n(clipbuf, (size_t)clipLen);
+    clipSeen = mos_clipboard_call(SYS_CLIPBOARD_CHANGES, 0, 0);
+}
+static void clip_fetch(void) {
+    uint64_t now = mos_clipboard_call(SYS_CLIPBOARD_CHANGES, 0, 0); size_t n; char* t; int i, o = 0;
+    if (now == clipSeen || !(t = mos_clipboard_get(&n))) return;
+    clipSeen = now;
+    for (i = 0; i < (int)n; i++) if (t[i] != '\r') t[o++] = t[i];
+    if (clip_store(t, o)) clipLine = 0;
+    free(t);
 }
 static char g_msg[120]; static int g_msg_err; static long g_msg_until;
 
@@ -1015,13 +1029,14 @@ static void select_line(void) {
     D->merge = 0; set_want(); reveal();
 }
 
-/* ---- clipboard (in-app only: the SDK has no system clipboard) ---- */
+/* ---- clipboard ---- */
 static void do_copy(void) {
     Doc* d = D; int a, b;
     if (has_sel(d)) { a = sel_a(d); b = sel_b(d); clipLine = 0; }
     else { int l = line_of(d, d->caret); a = d->ls[l]; b = line_end_(d, l); clipLine = 1; }
     if (!clip_store(d->text + a, b - a)) { set_msg("Out of memory", 1); return; }
     if (clipLine) clipbuf[clipLen++] = '\n';                 /* clip_store left room for it */
+    clip_share();
     set_msg("Copied", 0);
 }
 static void do_cut(void) {
@@ -1032,6 +1047,7 @@ static void do_cut(void) {
 }
 static void do_paste(void) {
     Doc* d = D;
+    clip_fetch();
     if (!clipLen) { set_msg("Clipboard is empty", 0); return; }
     if (clipLine && !has_sel(d)) {                        /* a whole line goes above the current one */
         int l = line_of(d, d->caret), p = d->ls[l], off = d->caret - p;
@@ -1123,6 +1139,7 @@ static int key_char(int key, int mods) {
     static const char sym_lo[] = "-=[]\\#;'`,./";
     static const char sym_up[] = "_+{}|~:\"~<>?";
     int c;
+    if (key >= 84 && key <= 99 && key != 88) return "/*-+\n1234567890."[key - 84];   /* the number pad */
     if ((key >= 4 && key <= 39) || (key >= 45 && key <= 56) || key == 100) {
         c = (unsigned char)mos_usb_key_to_ascii((uint8_t)key,
                 (uint8_t)((shift ? 0x02 : 0) | ((mods & M_ALTGR) ? 0x40 : 0)));
@@ -1148,13 +1165,14 @@ static int field_key(Field* f, int key, int mods) {
     (void)shift;
     if (ctrl) {
         if (key == K_A) { f->all = f->len > 0; f->caret = f->len; return 0; }
+        if (key == K_V) clip_fetch();
         if (key == K_V && clipLen) {
             char t[160]; int n = 0;
             while (n < clipLen && n < (int)sizeof t - 1 && clipbuf[n] != '\n' && clipbuf[n] != '\r') { t[n] = clipbuf[n]; n++; }
             t[n] = 0; field_insert(f, t, n); return 1;
         }
         if (key == K_C || key == K_X) {
-            if (f->len && clip_store(f->buf, f->len)) clipLine = 0;
+            if (f->len && clip_store(f->buf, f->len)) { clipLine = 0; clip_share(); }
             if (key == K_X) { f->len = 0; f->caret = 0; f->buf[0] = 0; f->all = 0; return 1; }
             return 0;
         }
@@ -1514,7 +1532,7 @@ static void do_goto(void) {
  * =========================================================================== */
 static int dragVsb, dragHsb;                             /* scrollbar thumbs being dragged */
 static int hoverId;                                      /* what the pointer is over, see hover_at() */
-enum { H_NONE = 0, H_PLUS = 1, H_VSB, H_HSB, H_SPLIT, H_TAB = 1000, H_CLOSE = 2000, H_ROW = 3000, H_FG = 4000, H_DLG = 5000 };
+enum { H_NONE = 0, H_PLUS = 1, H_VSB, H_HSB, H_SPLIT, H_TAB = 1000, H_CLOSE = 2000, H_ROW = 3000, H_FG = 4000, H_DLG = 5000, H_START = 6000 };
 
 static void R(int x, int y, int w, int h, uint32_t c) { if (w > 0 && h > 0) easyui.fillrect(x, y, w, h, c); }
 static void T(int x, int y, const char* s, uint32_t c) { easyui.drawtext(x, y, s, c, 1); }
@@ -1570,6 +1588,14 @@ static int hsb_thumb(int* tx, int* tw) {
 static void draw_occurrences(int line, int y, int x0);
 static void draw_completion(void);
 static void draw_palette(void);
+/* The list on an empty new document: what to do next. */
+#define START_N 6
+static int start_shown(void) { return D->len == 0 && D->untitled && L.tvw >= 320 && L.tvh >= START_N * 32 + 40; }
+static void start_rect(int i, int* r) {
+    r[2] = 300; r[3] = 30;
+    r[0] = L.tx + (L.tvw - r[2]) / 2; r[1] = L.ey + (L.tvh - START_N * 32) / 2 + i * 32;
+}
+
 static void draw_editor(void) {
     Doc* d = D;
     const easyui_theme_t* th = easyui.theme();
@@ -1662,11 +1688,19 @@ static void draw_editor(void) {
             R(x, y + 2, 2, LH - 4, 0xFFE6E6E6);
         }
     }
-    /* a hint on an empty new document */
-    if (d->len == 0 && d->untitled) {
-        static const char* hints[] = { "Ctrl+O  Open file", "Ctrl+S  Save", "Ctrl+B  Toggle sidebar", "Ctrl+F  Find   Ctrl+H  Replace", "Ctrl+G  Go to line", "Ctrl+W  Close tab" };
-        int k, y = L.ey + L.tvh / 2 - 70;
-        for (k = 0; k < 6; k++) { int w = TW(hints[k]); T(L.tx + (L.tvw - w) / 2, y + k * 22, hints[k], 0xFF4F5560); }
+    /* an empty new document says what to do next */
+    if (start_shown()) {
+        static const char* names[] = { "Open file", "Open folder", "Go to file", "Find", "Show or hide the sidebar", "Close tab" };
+        static const char* keys[] = { "Ctrl+O", "Ctrl+Shift+O", "Ctrl+P", "Ctrl+F", "Ctrl+B", "Ctrl+W" };
+        static const int icons[] = { EASYUI_ICON_OPEN, EASYUI_ICON_OPEN, EASYUI_ICON_SEARCH, EASYUI_ICON_SEARCH, EASYUI_ICON_LIST, EASYUI_ICON_CLOSE };
+        int k, r_[4];
+        for (k = 0; k < START_N; k++) {
+            int hot = hoverId == H_START + k; start_rect(k, r_);
+            if (hot) easyui.fillroundrect(r_[0], r_[1], r_[2], r_[3], 6, 0x18FFFFFFu);
+            easyui.drawicon(icons[k], r_[0] + 10, r_[1] + 7, 16, hot ? 0xFFE6E6E6u : 0xFF8B93A0u);
+            T(r_[0] + 36, r_[1] + 7, names[k], hot ? 0xFFE6E6E6u : 0xFFB4BBC6u);
+            T(r_[0] + r_[2] - 10 - TW(keys[k]), r_[1] + 7, keys[k], 0xFF6B7380u);
+        }
     }
     unclip();
 
@@ -2002,6 +2036,7 @@ static int hover_at(int x, int y) {
     if (sbOn && x >= L.sbw - 2 && x <= L.sbw + 3) return H_SPLIT;
     if (x >= L.ex + L.ew - SCROLL_W && y < L.ey + L.tvh) return H_VSB;
     if (L.needH && y >= L.ey + L.tvh) return H_HSB;
+    if (start_shown()) { int r[4]; for (i = 0; i < START_N; i++) { start_rect(i, r); if (in_rect(x, y, r)) return H_START + i; } }
     return H_NONE;
 }
 
@@ -2023,6 +2058,7 @@ static void find_changed(void) {
 
 static int pal_click(int x, int y);
 static int comp_click(int x, int y);
+static void start_click(int i);
 static void on_press(int v) {
     int x, y, b, i, bottom;
     (void)v;
@@ -2066,6 +2102,7 @@ static void on_press(int v) {
         return;
     }
     focus = F_EDITOR;
+    if (hover_at(x, y) >= H_START && hover_at(x, y) < H_START + START_N) { start_click(hover_at(x, y) - H_START); return; }
     if (x >= L.ex + L.ew - SCROLL_W && y < L.ey + L.tvh) {                     /* vertical scrollbar */
         int ty, th;
         if (vsb_thumb(&ty, &th)) {
@@ -2504,6 +2541,10 @@ static void run_command(int id) {
     }
     after_edit();
 }
+static void start_click(int i) {
+    static const int ids[START_N] = { CMD_OPEN, CMD_OPEN_FOLDER, CMD_QUICK_OPEN, CMD_FIND, CMD_SIDEBAR, CMD_CLOSE };
+    run_command(ids[i]);
+}
 static void pal_choose(void) {
     int mode = palMode, item;
     if (palSel < 0 || palSel >= palN) { palMode = PAL_NONE; return; }
@@ -2777,7 +2818,13 @@ static int tab_hook(int value) {
     return 1;
 }
 
-static void on_blink(int t) { (void)t; caretOn = !caretOn; }
+/* The caret blinks only in the window that is typed in. */
+static void on_blink(int t) {
+    (void)t;
+    if (easyui.active()) caretOn = !caretOn;
+    else if (caretOn) caretOn = 0;
+    else easyui.unchanged();
+}
 static void on_resize(int w) {
     (void)w;
     easyui.setsize(canvas, easyui.width(), easyui.height());

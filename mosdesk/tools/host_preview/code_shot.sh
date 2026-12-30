@@ -38,6 +38,7 @@ patch("x86_64/user_common.h", [
 ])
 patch("x86_64/user_syscalls.h", [(r'uint64_t result;\s*' + asm, 'uint64_t result = (uint64_t)host_syscall((long)number, (long)arg1, (long)arg2, (long)arg3);')])
 patch("window.h", [(r'uint64_t result;\s*' + asm, 'uint64_t result = (uint64_t)host_syscall((long)SYS_WINDOW, (long)(uintptr_t)request, 0, 0);')])
+patch("clipboard.h", [(r'uint64_t result;\s*' + asm, 'uint64_t result = (uint64_t)host_syscall((long)SYS_CLIPBOARD, (long)op, (long)(uintptr_t)text, (long)length);')])
 PY
 
 # --- a sandbox "0:/" with a small project and the fonts ---

@@ -10,7 +10,7 @@
  * track title, a seek line, round transport buttons (repeat and shuffle
  * on the sides) and the other .adi files of the folder as rows. Click a
  * row to play it; when a track ends the next one starts. The menu button
- * (top right) opens another folder. Volume is the panel's speaker menu.
+ * (top right) opens another folder. Colours follow the MOSdesk theme. Volume is the panel's speaker menu.
  *
  * Playback itself runs in the kernel (SYS_AUDIO, see audio.h), on the
  * Intel HD Audio or AC97 sound card, whichever the machine has.
@@ -36,17 +36,18 @@
 #define H0 600
 #define ROW_H 46
 
-/* Colors (the reference: navy body, purple-magenta header, pink accent). */
-#define C_BODY      0xFF1F2A44u
-#define C_HEAD_TOP  0xFF22304Fu
-#define C_HEAD_LOW  0xFF8A2D8Cu
-#define C_PILL      0xFF34405Cu
-#define C_TEXT      0xFFEEF1F7u
-#define C_DIM       0xFF9AA6BFu
-#define C_LINE      0xFF4A5675u
-#define C_PINK      0xFFEC4C8Au
-#define C_ROW_L     0xFF2B3653u
-#define C_ROW_R     0xFF3C4968u
+/* Colours: easyui's dark theme and the accent colour. */
+static uint32_t mix(uint32_t a, uint32_t b, uint32_t t);
+#define C_BODY      (easyui.theme()->background | 0xFF000000u)
+#define C_ACCENT    (easyui.theme()->accent)
+#define C_HEAD_TOP  mix(C_BODY, C_ACCENT, 40)
+#define C_HEAD_LOW  mix(C_BODY, C_ACCENT, 170)
+#define C_TEXT      (easyui.theme()->text)
+#define C_DIM       (easyui.theme()->muted)
+#define C_PILL      mix(C_BODY, 0xFFFFFFFFu, 26)
+#define C_LINE      mix(C_BODY, 0xFFFFFFFFu, 60)
+#define C_LIT      mix(C_ACCENT, 0xFFFFFFFFu, 50)
+#define C_ROW       mix(C_BODY, 0xFFFFFFFFu, 14)
 
 static char g_folder[PATH_SIZE];
 static char g_tracks[MAX_TRACKS][SYSCALL_DIRENT_NAME_SIZE];
@@ -292,10 +293,6 @@ static void icon_shuffle(float cx, float cy, uint32_t c) {
     triangle(cx + 4, cy + 1, cx + 4, cy + 9, cx + 10, cy + 5, c);
 }
 
-static void icon_menu(float cx, float cy, uint32_t c) {
-    for (int i = -1; i <= 1; i++) line(cx - 9, cy + i * 6, cx + 9, cy + i * 6, 1.8f, c);
-}
-
 /* A compact disc in a sleeve, as in the reference's album view. */
 static void icon_album(float cx, float cy, float s, uint32_t c) {
     float h = s * 0.5f;
@@ -394,9 +391,12 @@ static int next_index(void) {
 
 /* ---- refresh from the kernel's player ---- */
 
-static void refresh(int unused) {
-    (void)unused;
+static int g_breath;                 /* timer */
+static void breathe(int timer) { (void)timer; easyui.redraw(); }
+
+static void refresh(int timer) {
     syscall_audio_status_t st;
+    memset(&st, 0, sizeof st);
     if (mos_audio_status(&st) != SYS_SUCCESS) return;
     /* Track finished: go on with the next one. */
     if (st.state == SYSCALL_AUDIO_ENDED && g_last_state == SYSCALL_AUDIO_PLAYING &&
@@ -406,8 +406,16 @@ static void refresh(int unused) {
         if (next >= 0) { play_track(next); return; }
     }
     g_last_state = st.state;
-    g_st = st;
-    easyui.redraw();
+    if (memcmp(&g_st, &st, sizeof st)) {
+        g_st = st;
+        easyui.redraw();
+    } else if (timer) {
+        easyui.unchanged();
+    }
+    /* The disc breathes while music plays. */
+    const int moving = st.state == SYSCALL_AUDIO_PLAYING;
+    if (moving && !g_breath) g_breath = easyui.settimer(50, breathe);
+    if (!moving && g_breath) { easyui.stoptimer(g_breath); g_breath = 0; }
 }
 
 /* ---- drawing ---- */
@@ -427,7 +435,8 @@ static void draw(int unused) {
     easyui.fillrect(0, head, w, h - head, C_BODY);
 
     g_hit_menu = (box_t){ w - 48, 8, 40, 40 };
-    icon_menu((float)(w - 28), 28, g_hover == HIT_MENU ? 0xFFFFFFFFu : 0xD0FFFFFFu);
+    if (g_hover == HIT_MENU) easyui.fillroundrect(w - 46, 10, 36, 36, 7, 0x28FFFFFFu);
+    easyui.drawicon(EASYUI_ICON_OPEN, w - 38, 18, 20, g_hover == HIT_MENU ? 0xFFFFFFFFu : 0xD0FFFFFFu);
     char folder[64];
     fit(folder, sizeof folder, g_folder, w - 120, 14);
     easyui.drawtextfont(20, 20, folder, 0xB0FFFFFFu, EASYUI_FONT_MEDIUM, 14);
@@ -460,7 +469,7 @@ static void draw(int unused) {
         append(line_text, sizeof line_text, g_st.channels == 1 ? "mono" : "stereo");
         append(line_text, sizeof line_text, "  -");
     }
-    text_center(w / 2, y, line_text, g_note[0] ? C_PINK : C_DIM, 13);
+    text_center(w / 2, y, line_text, g_note[0] ? C_LIT : C_DIM, 13);
 
     char title[96], shown[96];
     if (g_st.state == SYSCALL_AUDIO_IDLE) strlcpy_safe(title, "Nothing playing", sizeof title);
@@ -474,8 +483,8 @@ static void draw(int unused) {
     uint32_t dur = g_st.duration_ms, pos = g_seeking ? g_seek_ms : g_st.position_ms;
     int knob = sx0 + (dur ? (int)((uint64_t)(sx1 - sx0) * pos / dur) : 0);
     easyui.fillroundrect(sx0, sy - 1, sx1 - sx0, 3, 1, C_LINE);
-    if (knob > sx0) easyui.fillroundrect(sx0, sy - 1, knob - sx0, 3, 1, C_PINK);
-    disc((float)knob, (float)sy + 0.5f, g_seeking || g_hover == HIT_SEEK ? 7.0f : 5.0f, C_PINK);
+    if (knob > sx0) easyui.fillroundrect(sx0, sy - 1, knob - sx0, 3, 1, C_LIT);
+    disc((float)knob, (float)sy + 0.5f, g_seeking || g_hover == HIT_SEEK ? 7.0f : 5.0f, C_LIT);
     g_hit_seek = (box_t){ sx0 - 8, sy - 12, sx1 - sx0 + 16, 24 };
     char t[16];
     format_time(t, sizeof t, pos);
@@ -493,9 +502,9 @@ static void draw(int unused) {
     g_hit_next = (box_t){ mid + gap - 20, by - 20, 40, 40 };
     g_hit_shuffle = (box_t){ mid + 2 * gap - 18, by - 18, 36, 36 };
     icon_repeat((float)(mid - 2 * gap), (float)by,
-                g_repeat ? C_PINK : g_hover == HIT_REPEAT ? C_TEXT : C_DIM);
+                g_repeat ? C_LIT : g_hover == HIT_REPEAT ? C_TEXT : C_DIM);
     icon_shuffle((float)(mid + 2 * gap), (float)by,
-                 g_shuffle ? C_PINK : g_hover == HIT_SHUFFLE ? C_TEXT : C_DIM);
+                 g_shuffle ? C_LIT : g_hover == HIT_SHUFFLE ? C_TEXT : C_DIM);
     for (int side = -1; side <= 1; side += 2) {
         int hover = g_hover == (side < 0 ? HIT_PREV : HIT_NEXT);
         float bx = (float)(mid + side * gap);
@@ -504,12 +513,9 @@ static void draw(int unused) {
         if (side < 0) icon_prev(bx, (float)by, C_TEXT);
         else icon_next(bx, (float)by, C_TEXT);
     }
-    /* The big button: a soft halo and a glossy face. */
+    /* The big button, on a soft halo. */
     disc((float)mid, (float)by, 34, 0x30000000u);
-    disc((float)mid, (float)by, 30, g_hover == HIT_PLAY ? 0xFF6E7C9Cu : 0xFF5A6788u);
-    for (int i = 0; i < 12; i++)                    /* lighter toward the top */
-        disc((float)mid, (float)by - 6 - i, 22 - (float)i * 1.6f, 0x0CFFFFFFu);
-    ring((float)mid, (float)by, 30, 1.4f, 0x60FFFFFFu);
+    disc((float)mid, (float)by, 30, g_hover == HIT_PLAY ? mix(C_ACCENT, 0xFFFFFFFFu, 36) : C_ACCENT);
     if (playing) icon_pause((float)mid, (float)by, 22, 0xFFFFFFFFu);
     else icon_play((float)mid + 2, (float)by, 22, 0xFFFFFFFFu);
 
@@ -522,26 +528,24 @@ static void draw(int unused) {
     if (g_list_scroll < 0) g_list_scroll = 0;
     if (!g_track_count) {
         text_center(w / 2, ly + 14, "No .adi files here", C_DIM, 14);
-        text_center(w / 2, ly + 36, "Open another folder with the menu button", C_DIM, 12);
+        text_center(w / 2, ly + 36, "The folder button at the top opens another one", C_DIM, 12);
     }
     for (int i = 0; i < rows && g_list_scroll + i < g_track_count; i++) {
         int row = g_list_scroll + i, ry = ly + i * ROW_H;
         int rw = w - 32;
-        for (int x = 0; x < rw; x += 4)             /* left-to-right gradient */
-            easyui.fillrect(16 + x, ry + 2, rw - x < 4 ? rw - x : 4, ROW_H - 6,
-                            mix(C_ROW_L, C_ROW_R, (uint32_t)(x * 255 / rw)));
-        if (row == g_hover_row) easyui.fillrect(16, ry + 2, rw, ROW_H - 6, 0x18FFFFFFu);
+        easyui.fillroundrect(16, ry + 2, rw, ROW_H - 6, 7, C_ROW);
+        if (row == g_hover_row) easyui.fillroundrect(16, ry + 2, rw, ROW_H - 6, 7, 0x18FFFFFFu);
         int current = row == g_current && g_st.state != SYSCALL_AUDIO_IDLE;
-        if (current) easyui.fillrect(16, ry + 2, 3, ROW_H - 6, C_PINK);
+        if (current) easyui.fillroundrect(16, ry + 9, 3, ROW_H - 20, 1, C_LIT);
         char name[96];
         track_title(name, sizeof name, g_tracks[row]);
         fit(shown, sizeof shown, name, rw - 70, 14);
-        easyui.drawtextfont(30, ry + 8, shown, current ? C_PINK : C_TEXT,
+        easyui.drawtextfont(30, ry + 8, shown, current ? C_LIT : C_TEXT,
                             EASYUI_FONT_MEDIUM, 14);
         easyui.drawtextfont(30, ry + 26, current && playing ? "Playing" : "ADI audio",
                             C_DIM, EASYUI_FONT_MEDIUM, 11);
         float ix = (float)(16 + rw - 26), iy = (float)(ry + ROW_H / 2 - 1);
-        if (current && playing) icon_pause(ix, iy, 13, C_PINK);
+        if (current && playing) icon_pause(ix, iy, 13, C_LIT);
         else icon_play(ix, iy, 13, row == g_hover_row ? C_TEXT : C_DIM);
     }
     if (g_track_count > rows && rows > 0) {         /* scroll position */
@@ -619,9 +623,10 @@ static void on_press(int unused) {
         default: break;
     }
     refresh(0);
+    easyui.redraw();
 }
 
-static void on_frame(int unused) {
+static void on_mouse(int unused) {
     (void)unused;
     int x, y, b, row;
     easyui.mouse(&x, &y, &b);
@@ -641,9 +646,10 @@ static void on_frame(int unused) {
         g_hover_row = row;
         easyui.redraw();
     }
-    /* The disc breathes while playing. */
-    if (g_st.state == SYSCALL_AUDIO_PLAYING && (mos_uptime() / 50) % 2 == 0) easyui.redraw();
 }
+
+/* The pointer left the window. */
+static void on_leave(int unused) { (void)unused; g_hover = HIT_NONE; g_hover_row = -1; }
 
 static void on_wheel(int delta) {
     g_list_scroll -= delta;
@@ -662,6 +668,7 @@ static void on_close(int v) {
 }
 
 int main(int argc, char** argv) {
+    easyui.setdarkmode(1);
     if (!easyui.init("Player", W0, H0)) return 1;
     easyui.setsmoothtext(1);
     g_rand ^= (uint32_t)mos_uptime();
@@ -671,7 +678,8 @@ int main(int argc, char** argv) {
     easyui.recallfunc(canvas, ONDRAW, draw);
     easyui.recallfunc(canvas, ONPRESS, on_press);
     easyui.recallfunc(canvas, ONWHEEL, on_wheel);
-    easyui.recallfunc(EASYUI_WINDOW, ONFRAME, on_frame);
+    easyui.recallfunc(canvas, ONMOUSE, on_mouse);
+    easyui.recallfunc(canvas, ONLEAVE, on_leave);
     easyui.recallfunc(EASYUI_WINDOW, ONRESIZE, on_resize);
     easyui.recallfunc(EASYUI_WINDOW, ONCLOSE, on_close);
 

@@ -542,7 +542,7 @@ typedef struct {
 } calc_key_t;
 
 static calc_key_t basic_keys[KEY_ROWS][BASIC_COLUMNS] = {
-    {{"C", 0, KEY_CLEAR, 0}, {"<-", 0, KEY_BACK, 0},
+    {{"C", 0, KEY_CLEAR, 0}, {"", 0, KEY_BACK, 0},
      {"%", "%", KEY_INSERT, 0}, {"/", "/", KEY_INSERT, 0}},
     {{"7", "7", KEY_INSERT, 0}, {"8", "8", KEY_INSERT, 0},
      {"9", "9", KEY_INSERT, 0}, {"*", "*", KEY_INSERT, 0}},
@@ -773,13 +773,23 @@ int main(void) {
             easyui.recallfunc(key->widget, ONPRESS, on_key);
         }
     }
+    /* big digits, and real signs for the operators */
+    static const int icons[KEY_ROWS][BASIC_COLUMNS] = {
+        {0, EASYUI_ICON_BACKSPACE, 0, EASYUI_ICON_DIVIDE}, {0, 0, 0, EASYUI_ICON_CLOSE},
+        {0, 0, 0, EASYUI_ICON_MINUS}, {0, 0, 0, EASYUI_ICON_PLUS}, {0, 0, 0, EASYUI_ICON_EQUALS}};
+    for (int r = 0; r < KEY_ROWS; r++) {
+        for (int c = 0; c < BASIC_COLUMNS; c++) {
+            int widget = basic_keys[r][c].widget;
+            easyui.settextsize(widget, 2);
+            if (!icons[r][c]) continue;
+            easyui.seticon(widget, icons[r][c]);
+            easyui.settext(widget, "");
+        }
+    }
     easyui.recallfunc(EASYUI_WINDOW, ONRESIZE, on_resize);
     layout(easyui.width(), easyui.height());
     easyui.setfocus(entry);
 
-    while (true) {
-        easyui.run();
-        mos_sleep(16);
-    }
+    return easyui.run();
 }
 #endif

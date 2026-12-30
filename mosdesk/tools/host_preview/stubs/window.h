@@ -73,6 +73,7 @@ uint64_t mos_window_close(uint32_t id);
 uint64_t mos_window_set_resizable(uint32_t id, bool b);
 uint64_t mos_window_set_style(uint32_t id, syscall_window_style_t s);
 uint64_t mos_window_next_event(uint32_t id, syscall_window_event_t* e);
+static inline uint64_t mos_window_wait_event(uint32_t id, uint32_t timeout_ms) { (void)id; (void)timeout_ms; return 0; }
 typedef syscall_window_info_t syscall_window_info_dummy_t;
 uint64_t mos_window_get_info(uint32_t id, syscall_window_info_t* i);
 uint64_t mos_window_get_cursor_state(syscall_cursor_state_t* state);

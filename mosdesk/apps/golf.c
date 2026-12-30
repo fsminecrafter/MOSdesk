@@ -2867,6 +2867,6 @@ int main(void) {
         was_moving = ball_moving;
 
         render();
-        mos_sleep(8);
+        mos_window_wait_event(window_id, 8);
     }
 }
