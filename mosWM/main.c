@@ -3,11 +3,13 @@
 #include <stdint.h>
 
 #include "graphics.h"
+#include "display.h"
 #include "string.h"
 #include "window.h"
 #include "file_icons.h"
 #include "wm_text.h"
 #include "wm_panel_icons.h"
+#include "wm_taskbar.h"
 #include "net.h"
 
 /* SYS_POWER, as in the kernel's x86_64/syscall.h (an older SDK copy may
@@ -92,7 +94,8 @@ static uint64_t mos_window_get_icon(uint32_t id, uint32_t* pixels) {
 #define BROWSER_FOOTER_HEIGHT 26u
 #define BROWSER_TOOL_COUNT 5u
 #define CURSOR_PATCH_SIZE (CURSOR_MAX_SIZE * 2u)
-#define MENU_MAX_ITEMS 14u
+#define SETTINGS_PROGRAM "0:/programs/mosdesk/mosdesk.run"
+#define MENU_MAX_ITEMS (MAX_WINDOWS > 14u ? MAX_WINDOWS : 14u)
 #define MENU_WIDTH 204
 #define MENU_ITEM_HEIGHT 30
 #define SHORTCUT_EXTENSION ".lnk"
@@ -159,6 +162,7 @@ typedef struct {
     /* The window was shown in the last repaint, at the size it has now. */
     bool drawn_shown;
     uint32_t icon_sum;
+    uint32_t program_icon;          /* PROGRAM_ICON_*: used without its own */
     uint32_t icon_pixels[SYSCALL_WINDOW_ICON_PIXELS];
     /* The window as last listed, kept so it can still be drawn (as a
      * closing "ghost") after its program has gone. */
@@ -218,6 +222,7 @@ typedef enum {
     MENU_ACTION_FILES,
     MENU_ACTION_WALLPAPERS,
     MENU_ACTION_SETTINGS,
+    MENU_ACTION_DISPLAY_SETTINGS,
     MENU_ACTION_TIME_SETTINGS,
     MENU_ACTION_ADD_TO_DESKTOP,
     MENU_ACTION_COPY_TO,
@@ -227,7 +232,9 @@ typedef enum {
     MENU_ACTION_CUT,
     MENU_ACTION_OPEN_CODE,
     MENU_ACTION_TERMINAL_HERE,
-    MENU_ACTION_TOGGLE_HIDDEN
+    MENU_ACTION_TOGGLE_HIDDEN,
+    MENU_ACTION_WINDOW,          /* and up: a window behind the panel's "+N" */
+    MENU_ACTION_WINDOW_LAST = MENU_ACTION_WINDOW + MAX_WINDOWS
 } menu_action_t;
 
 typedef struct {
@@ -243,7 +250,8 @@ typedef enum {
     DIALOG_RENAME,
     DIALOG_NEW_FOLDER,
     DIALOG_DELETE,
-    DIALOG_PICK_FOLDER
+    DIALOG_PICK_FOLDER,
+    DIALOG_DISPLAY
 } dialog_kind_t;
 
 typedef struct {
@@ -298,6 +306,8 @@ static int32_t cursor_y;
 static int32_t mouse_remainder_x;
 static int32_t mouse_remainder_y;
 static uint32_t focused_id;
+#define FOCUS_HISTORY MAX_WINDOWS
+static uint32_t focus_history[FOCUS_HISTORY];   /* window ids, newest first */
 /* Key repeat: the kernel sends one KEY_DOWN per press, so mosWM repeats a
  * held key for the focused window itself (the first repeat after
  * KEY_REPEAT_DELAY_MS, then one every KEY_REPEAT_RATE_MS). Repeated
@@ -638,6 +648,13 @@ static void reload_desktop_apps(void);
 static bool reload_desktop_files(void);
 static void update_user_paths(void);
 static void open_settings(const char* page);
+static void run_menu_action(menu_action_t action);
+static void close_dialog(void);
+static void draw_display_question(void);
+static void display_answer(bool yes);
+static void activate_window(syscall_window_info_t* info);
+static uint32_t menu_window_ids[MAX_WINDOWS];       /* MENU_ACTION_WINDOW */
+static const cached_window_t* menu_window_entry(menu_action_t action);
 
 static void copy_pixels(uint32_t* destination, const uint32_t* source,
                         size_t count) {
@@ -4692,6 +4709,59 @@ static void refresh_window_icon(cached_window_t* entry, bool force) {
     entry->icon_checked = true;
 }
 
+/* A program that sets no window icon gets the one in its .run file, found
+ * through the process that owns the window. Looked up once per window. */
+#define PROGRAM_ICON_UNKNOWN 0u
+#define PROGRAM_ICON_NONE 1u
+#define PROGRAM_ICON_FOUND 2u
+#define PROGRAM_ICON_SETTINGS 3u        /* one of mosWM's own icons */
+#ifdef SYS_TASK_LIST
+static uint32_t find_program_icon(uint64_t pid, uint32_t* pixels) {
+    static syscall_task_info_t tasks[128];
+    int64_t count = (int64_t)mos_syscall3(SYS_TASK, SYS_TASK_LIST,
+        (uint64_t)(uintptr_t)tasks, sizeof(tasks) / sizeof(tasks[0]));
+    for (int64_t i = 0; i < count &&
+         i < (int64_t)(sizeof(tasks) / sizeof(tasks[0])); i++) {
+        if (tasks[i].pid != pid) continue;
+        /* "0:/programs/mos_edit.run@1000000005B [pid 8]" */
+        char path[sizeof(tasks[i].name)];
+        uint32_t length = 0;
+        while (length + 1u < sizeof(path) && tasks[i].name[length] &&
+               tasks[i].name[length] != '@') {
+            path[length] = tasks[i].name[length];
+            length++;
+        }
+        path[length] = '\0';
+        for (uint32_t k = 0; k < desktop_app_count; k++) {
+            if (strcmp(desktop_apps[k].path, path)) continue;
+            if (desktop_apps[k].has_icon)
+                memcpy(pixels, desktop_apps[k].icon_pixels,
+                       sizeof(desktop_apps[k].icon_pixels));
+            if (desktop_apps[k].has_icon) return PROGRAM_ICON_FOUND;
+        }
+        return !strcmp(path, SETTINGS_PROGRAM) ? PROGRAM_ICON_SETTINGS
+            : read_bundle_icon(path, pixels) ? PROGRAM_ICON_FOUND
+                                             : PROGRAM_ICON_NONE;
+    }
+    return PROGRAM_ICON_NONE;
+}
+#else
+static uint32_t find_program_icon(uint64_t pid, uint32_t* pixels) {
+    (void)pid;
+    (void)pixels;
+    return PROGRAM_ICON_NONE;
+}
+#endif
+
+static void use_program_icon(cached_window_t* entry, uint64_t pid) {
+    if (!entry || entry->has_icon || entry->id == browser_window_id) return;
+    if (entry->program_icon == PROGRAM_ICON_UNKNOWN)
+        entry->program_icon = find_program_icon(pid, entry->icon_pixels);
+    if (entry->program_icon != PROGRAM_ICON_FOUND) return;
+    entry->has_icon = true;
+    entry->icon_sum = 1u;
+}
+
 static uint32_t window_mode(const syscall_window_info_t* info) {
     if (info->flags & SYSCALL_WINDOW_MINIMIZED) return MODE_MINIMIZED;
     if (info->flags & SYSCALL_WINDOW_FULLSCREEN) return MODE_FULLSCREEN;
@@ -5267,11 +5337,16 @@ static void prepare_cursor_pixels(void) {
     }
 }
 
+static bool screen_blit(const uint32_t* pixels, uint32_t stride,
+                        uint32_t rows, int32_t sx, int32_t sy, int32_t width,
+                        int32_t height, int32_t dx, int32_t dy);
+static bool screen_present(int32_t x, int32_t y, int32_t width,
+                           int32_t height);
+
 static bool blit_canvas_rect(int32_t x, int32_t y, int32_t width,
                              int32_t height) {
-    return mos_graphics_blit_surface(canvas, display.width, display.height,
-        display.width * sizeof(uint32_t), x, y, width, height, x, y,
-        SYS_GRAPHICS_BLIT_OPAQUE) == SYS_SUCCESS;
+    return screen_blit(canvas, display.width, display.height, x, y, width,
+                       height, x, y);
 }
 
 /* Sends the finished scene to the screen with the pointer on top. `full`
@@ -5365,10 +5440,9 @@ static void present_frame(bool full, const rect_t* areas,
                 }
             }
         }
-        ok = ok && mos_graphics_blit_surface(cursor_patch, CURSOR_PATCH_SIZE,
-            (uint32_t)height, CURSOR_PATCH_SIZE * sizeof(uint32_t), 0, 0,
-            width, height, left, top, SYS_GRAPHICS_BLIT_OPAQUE) ==
-            SYS_SUCCESS;
+        ok = ok && screen_blit(cursor_patch, CURSOR_PATCH_SIZE,
+                               (uint32_t)height, 0, 0, width, height, left,
+                               top);
     }
     if (!ok) {
         strcpy(status_message, "Framebuffer update failed");
@@ -5377,19 +5451,19 @@ static void present_frame(bool full, const rect_t* areas,
     }
 
     if (full) {
-        ok = mos_graphics_present(0, 0, (int32_t)display.width,
-                                  (int32_t)display.height) == SYS_SUCCESS;
+        ok = screen_present(0, 0, (int32_t)display.width,
+                            (int32_t)display.height);
     } else {
         for (uint32_t i = 0; i < area_count; i++)
-            ok = mos_graphics_present(areas[i].left, areas[i].top,
-                areas[i].right - areas[i].left,
-                areas[i].bottom - areas[i].top) == SYS_SUCCESS && ok;
+            ok = screen_present(areas[i].left, areas[i].top,
+                                areas[i].right - areas[i].left,
+                                areas[i].bottom - areas[i].top) && ok;
         if (cursor_drawn && cursor_drawn_width > 0 && cursor_drawn_height > 0)
-            ok = mos_graphics_present(cursor_drawn_x, cursor_drawn_y,
-                cursor_drawn_width, cursor_drawn_height) == SYS_SUCCESS && ok;
+            ok = screen_present(cursor_drawn_x, cursor_drawn_y,
+                                cursor_drawn_width, cursor_drawn_height) &&
+                 ok;
         if (width > 0 && height > 0)
-            ok = mos_graphics_present(left, top, width, height) ==
-                 SYS_SUCCESS && ok;
+            ok = screen_present(left, top, width, height) && ok;
     }
     if (!ok) {
         strcpy(status_message, "Display present failed");
@@ -5444,7 +5518,9 @@ static void draw_mini_logo(int32_t x, int32_t y, uint32_t color) {
  * other entry A-Z under letter headings. Only the A-Z list scrolls. */
 #define LAUNCHER_ROW 38
 #define LAUNCHER_HEADING 24
-#define LAUNCHER_TOP (66 + 26)      /* header + "SYSTEM" label */
+#define LAUNCHER_SEARCH_Y 64        /* the search box, below the header */
+#define LAUNCHER_SEARCH_H 32
+#define LAUNCHER_TOP (66 + 38 + 26) /* header, search, "SYSTEM" label */
 #define LAUNCHER_LIST_GAP 30        /* "APPLICATIONS" label */
 #define LAUNCHER_FOOT 40
 #define LAUNCHER_MAX_ITEMS (4u + MAX_DESKTOP_APPS)
@@ -5468,6 +5544,11 @@ static uint32_t launcher_pinned;   /* items[0 .. pinned-1] */
 static uint32_t launcher_count;
 static int32_t launcher_list_height;
 static int32_t launcher_scroll;    /* pixels the A-Z list is scrolled */
+static int32_t launcher_full_height;   /* of the menu without a search */
+/* What was typed with the menu open; the list then shows what matches. */
+static char launcher_query[32];
+static uint32_t launcher_query_length;
+static uint32_t launcher_selected = UINT32_MAX;     /* arrow keys */
 
 static const char* launcher_label(const launcher_item_t* item) {
     switch (item->kind) {
@@ -5492,7 +5573,61 @@ static int launcher_compare(const launcher_item_t* a,
     }
 }
 
+/* How well a name fits the search: 0 starts with it, 1 has a word that
+ * does, 2 has it somewhere, 3 not at all. */
+static uint32_t launcher_rank(const char* name) {
+    uint32_t best = 3u;
+    for (uint32_t at = 0; name[at]; at++) {
+        uint32_t k = 0;
+        while (k < launcher_query_length && name[at + k] &&
+               launcher_upper(name[at + k]) ==
+                   launcher_upper(launcher_query[k]))
+            k++;
+        if (k < launcher_query_length) continue;
+        uint32_t rank = !at ? 0u
+            : name[at - 1u] == ' ' || name[at - 1u] == '-' ? 1u : 2u;
+        if (rank < best) best = rank;
+    }
+    return best;
+}
+
+static void launcher_build_search(void) {
+    uint32_t n = 0;
+    uint32_t ranks[LAUNCHER_MAX_ITEMS];
+    for (uint32_t i = 0; i < desktop_app_count + 3u &&
+         n < LAUNCHER_MAX_ITEMS; i++) {
+        launcher_item_t item = {
+            i == 0u ? LAUNCHER_FILES : i == 1u ? LAUNCHER_SETTINGS
+                : i == 2u ? LAUNCHER_WALLPAPER : LAUNCHER_APP,
+            i < 3u ? 0u : i - 3u, 0, 0};
+        uint32_t rank = launcher_rank(launcher_label(&item));
+        if (rank > 2u ||
+            (item.kind == LAUNCHER_APP &&
+             !strcmp(desktop_apps[item.app].name, "mosdesk")))
+            continue;
+        uint32_t at = n++;
+        while (at > 0 && (ranks[at - 1u] > rank ||
+               (ranks[at - 1u] == rank &&
+                launcher_compare(&launcher_items[at - 1u], &item) > 0))) {
+            launcher_items[at] = launcher_items[at - 1u];
+            ranks[at] = ranks[at - 1u];
+            at--;
+        }
+        launcher_items[at] = item;
+        ranks[at] = rank;
+    }
+    for (uint32_t i = 0; i < n; i++)
+        launcher_items[i].offset = (int32_t)i * LAUNCHER_ROW;
+    launcher_pinned = 0;
+    launcher_count = n;
+    launcher_list_height = (int32_t)n * LAUNCHER_ROW;
+}
+
 static void launcher_build(void) {
+    if (launcher_query_length) {
+        launcher_build_search();
+        return;
+    }
     uint32_t n = 0, terminal = UINT32_MAX;
     for (uint32_t i = 0; i < desktop_app_count; i++)
         if (!strcmp(desktop_apps[i].name, "Terminal")) terminal = i;
@@ -5504,6 +5639,8 @@ static void launcher_build(void) {
     launcher_items[n++] = (launcher_item_t){LAUNCHER_WALLPAPER, 0, 0, 0};
     for (uint32_t i = 0; i < desktop_app_count && n < LAUNCHER_MAX_ITEMS; i++) {
         if (i == terminal || !strcmp(desktop_apps[i].name, "mosdesk")) continue;
+        /* Command-line programs have no icon: the search finds them. */
+        if (!desktop_apps[i].has_icon) continue;
         launcher_items[n++] = (launcher_item_t){LAUNCHER_APP, i, 0, 0};
     }
     /* Insertion sort: a few dozen entries at most. */
@@ -5537,8 +5674,12 @@ static void start_menu_bounds(int32_t* x, int32_t* y, int32_t* width,
                               int32_t* height) {
     launcher_build();
     *width = 286;
-    *height = LAUNCHER_TOP + (int32_t)launcher_pinned * LAUNCHER_ROW +
-              LAUNCHER_LIST_GAP + launcher_list_height + LAUNCHER_FOOT;
+    /* The menu keeps its size while a search makes the list shorter. */
+    if (!launcher_query_length || !launcher_full_height)
+        launcher_full_height = LAUNCHER_TOP +
+            (int32_t)launcher_pinned * LAUNCHER_ROW + LAUNCHER_LIST_GAP +
+            launcher_list_height + LAUNCHER_FOOT;
+    *height = launcher_full_height;
     *x = 12;
     if (*height > (int32_t)display.height - (int32_t)TASKBAR_HEIGHT - 18)
         *height = (int32_t)display.height - (int32_t)TASKBAR_HEIGHT - 18;
@@ -5549,8 +5690,8 @@ static void start_menu_bounds(int32_t* x, int32_t* y, int32_t* width,
 static void launcher_list_area(int32_t* top, int32_t* bottom) {
     int32_t x, y, width, height;
     start_menu_bounds(&x, &y, &width, &height);
-    *top = y + LAUNCHER_TOP + (int32_t)launcher_pinned * LAUNCHER_ROW +
-           LAUNCHER_LIST_GAP;
+    *top = y + LAUNCHER_TOP + (launcher_query_length ? 0
+        : (int32_t)launcher_pinned * LAUNCHER_ROW + LAUNCHER_LIST_GAP);
     *bottom = y + height - LAUNCHER_FOOT;
 }
 
@@ -5638,6 +5779,37 @@ static uint32_t start_menu_row_at(int32_t px, int32_t py) {
         if (py >= row_y && py < row_y + 36) return item;
     }
     return UINT32_MAX;
+}
+
+static void launcher_open(bool open) {
+    start_menu_open = open;
+    launcher_scroll = 0;
+    launcher_query[0] = '\0';
+    launcher_query_length = 0;
+    launcher_selected = UINT32_MAX;
+    if (open) menu_open = false;
+}
+
+static void launcher_select(int32_t step) {
+    launcher_build();
+    if (!launcher_count) return;
+    if (launcher_selected >= launcher_count)
+        launcher_selected = step > 0 ? 0u : launcher_count - 1u;
+    else if (step > 0)
+        launcher_selected = (launcher_selected + 1u) % launcher_count;
+    else
+        launcher_selected = (launcher_selected + launcher_count - 1u) %
+                            launcher_count;
+    if (launcher_selected < launcher_pinned) return;
+    /* Bring it into view. */
+    int32_t top, bottom;
+    launcher_list_area(&top, &bottom);
+    int32_t offset = launcher_items[launcher_selected].offset;
+    if (offset + LAUNCHER_ROW - launcher_scroll > bottom - top)
+        launcher_scroll = offset + LAUNCHER_ROW - (bottom - top);
+    if (offset - LAUNCHER_HEADING < launcher_scroll)
+        launcher_scroll = offset > LAUNCHER_HEADING
+            ? offset - LAUNCHER_HEADING : 0;
 }
 
 /* Opens a launcher item; menu_for_app asks for the right-click menu. */
@@ -6382,6 +6554,63 @@ static uint64_t net_signature(void) {
     return hash;
 }
 
+#define MORE_TASKBAR_HOVER 1002u         /* hover_taskbar: the "+N" button */
+
+/* The window buttons, between the launcher and the tray. */
+static taskbar_layout_t taskbar_windows(uint64_t count) {
+    int32_t x, y;
+    net_icon_rect(&x, &y);
+    return taskbar_layout(60, x - 10, (uint32_t)count);
+}
+
+/* For a window whose program has no icon of its own. */
+static moswm_file_icon_t standard_window_icon(uint32_t id) {
+    const cached_window_t* entry = cache_for(id);
+    return id == browser_window_id ? MOSWM_ICON_FOLDER
+        : entry && entry->program_icon == PROGRAM_ICON_SETTINGS
+            ? MOSWM_ICON_SETTINGS : MOSWM_ICON_APP;
+}
+
+static void draw_window_icon(const syscall_window_info_t* info, int32_t x,
+                             int32_t y, uint32_t size) {
+    const cached_window_t* entry = cache_for(info->id);
+    if (entry && entry->has_icon)
+        draw_custom_icon(entry->icon_pixels, x, y, size);
+    else
+        wm_icon(x, y, standard_window_icon(info->id), size);
+}
+
+/* The title of a window whose button shows only its icon, while the pointer
+ * is on it. */
+static char taskbar_tip_text[SYSCALL_WINDOW_MAX_TITLE];
+
+static rect_t taskbar_tip(const syscall_window_info_t* windows,
+                          uint64_t count) {
+    taskbar_layout_t layout = taskbar_windows(count);
+    if (layout.labels || !hover_taskbar || hover_taskbar > layout.shown ||
+        menu_open || start_menu_open)
+        return (rect_t){0};
+    fit_text_px(taskbar_tip_text, sizeof(taskbar_tip_text),
+                windows[hover_taskbar - 1u].title, 260u, 1u);
+    int32_t width = (int32_t)moswm_text_width(taskbar_tip_text, 1u) + 20;
+    int32_t left = taskbar_button_x(&layout, hover_taskbar - 1u) +
+                   (taskbar_button_width(&layout) - width) / 2;
+    if (left < 4) left = 4;
+    int32_t bottom = (int32_t)display.height - (int32_t)TASKBAR_HEIGHT - 6;
+    return (rect_t){left, bottom - 28, left + width, bottom};
+}
+
+static void draw_taskbar_tip(const syscall_window_info_t* windows,
+                             uint64_t count) {
+    rect_t box = taskbar_tip(windows, count);
+    int32_t width = box.right - box.left;
+    if (width <= 0) return;
+    fill_rounded_rect(box.left, box.top, width, 28, 6, 0xFF3A4249u);
+    fill_rounded_rect(box.left + 1, box.top + 1, width - 2, 26, 5,
+                      0xFF1F2428u);
+    wm_text(box.left + 10, box.top + 8, taskbar_tip_text, 0xFFF2F6F9u, 0, 1);
+}
+
 static void draw_taskbar(const syscall_window_info_t* windows,
                          uint64_t count) {
     int32_t top = (int32_t)display.height - (int32_t)TASKBAR_HEIGHT;
@@ -6446,9 +6675,10 @@ static void draw_taskbar(const syscall_window_info_t* windows,
     }
 
     /* Task manager: one rounded entry per window, Plasma-style indicator. */
-    int32_t x = 60;
-    for (uint64_t i = 0; i < count && (uint32_t)x + 184u < display.width - 220u;
-         i++) {
+    taskbar_layout_t layout = taskbar_windows(count);
+    int32_t w = taskbar_button_width(&layout);
+    for (uint32_t i = 0; i < layout.shown; i++) {
+        int32_t x = taskbar_button_x(&layout, i);
         const syscall_window_info_t* info = &windows[i];
         bool focused = info->id == focused_id;
         bool minimized = (info->flags & SYSCALL_WINDOW_MINIMIZED) != 0;
@@ -6456,56 +6686,63 @@ static void draw_taskbar(const syscall_window_info_t* windows,
         if (aero) {
             /* Windows 7 task buttons: framed glass, brighter when active. */
             if (focused || hover || !minimized) {
-                fill_gradient_rounded(x, top + 4, 176, 40, 3u,
+                fill_gradient_rounded(x, top + 4, w, 40, 3u,
                                       focused ? 0x70FFFFFFu
                                               : hover_mix(0x28FFFFFFu,
                                                           0x50FFFFFFu, hover),
                                       focused ? 0x30FFFFFFu
                                               : hover_mix(0x08FFFFFFu,
                                                           0x20FFFFFFu, hover));
-                fill_rect(x + 2, top + 24, 172, 18,
+                fill_rect(x + 2, top + 24, w - 4, 18,
                           focused ? 0x30000000u : 0x18000000u);
-                stroke_rounded_rect(x, top + 4, 176, 40, 3u, 0xB0101820u);
-                stroke_rounded_rect(x + 1, top + 5, 174, 38, 2u,
+                stroke_rounded_rect(x, top + 4, w, 40, 3u, 0xB0101820u);
+                stroke_rounded_rect(x + 1, top + 5, w - 2, 38, 2u,
                                     focused ? 0x90FFFFFFu : 0x50FFFFFFu);
             }
         } else if (liquid_style()) {
             if (focused || hover) {
-                fill_rounded_rect(x, top + 7, 176, 34, 17u,
+                fill_rounded_rect(x, top + 7, w, 34, 17u,
                                   focused ? 0x30FFFFFFu
                                           : hover_alpha(0x1CFFFFFFu, hover));
-                stroke_rounded_rect(x, top + 7, 176, 34, 17u,
+                stroke_rounded_rect(x, top + 7, w, 34, 17u,
                                     focused ? 0x48FFFFFFu
                                             : hover_alpha(0x24FFFFFFu, hover));
             }
             if (!minimized)
-                fill_rounded_rect(x + 84, top + 40, 8, 3, 1u,
+                fill_rounded_rect(x + w / 2 - 4, top + 40, 8, 3, 1u,
                                   focused ? accent : 0x90FFFFFFu);
         } else {
         if (focused)
-            fill_rounded_rect(x, top + 5, 176, 38, 6, 0x38FFFFFFu);
+            fill_rounded_rect(x, top + 5, w, 38, 6, 0x38FFFFFFu);
         else if (hover)
-            fill_rounded_rect(x, top + 5, 176, 38, 6,
+            fill_rounded_rect(x, top + 5, w, 38, 6,
                               hover_alpha(0x24FFFFFFu, hover));
         if (focused)
-            fill_rect(x + 6, top + 44, 164, 3, accent);
+            fill_rect(x + 6, top + 44, w - 12, 3, accent);
         else
-            fill_rect(x + 78, top + 45, 20, 2,
+            fill_rect(x + w / 2 - 10, top + 45, 20, 2,
                       minimized ? 0x50FFFFFFu : 0xA0FFFFFFu);
         }
+        draw_window_icon(info, layout.labels ? x + 8 : x + (w - 24) / 2,
+                         top + 12, 24u);
+        if (!layout.labels) continue;
         char label[SYSCALL_WINDOW_MAX_TITLE];
-        cached_window_t* entry = cache_for(info->id);
-        bool has_icon = entry && entry->has_icon;
-        fit_text_px(label, sizeof(label), info->title, 126u, 2);
-        if (has_icon)
-            draw_custom_icon(entry->icon_pixels, x + 8, top + 12, 24u);
-        else
-            wm_icon(x + 8, top + 12, info->id == browser_window_id
-                    ? MOSWM_ICON_FOLDER : MOSWM_ICON_APP, 24u);
+        fit_text_px(label, sizeof(label), info->title, w - 50, 2);
         wm_text(x + 40, top + 16, label,
                 minimized ? 0xFF8C9BA6u : 0xFFEAF2F8u,
                 aero ? 0xA0000000u : 0u, 2);
-        x += 180;
+    }
+    if (layout.shown < layout.total) {
+        /* The windows that do not fit are in a menu behind this button. */
+        int32_t x = taskbar_button_x(&layout, TASKBAR_MORE);
+        uint32_t hover = hover_amount(HOVER_KEY_TASKBAR | MORE_TASKBAR_HOVER);
+        fill_rounded_rect(x, top + 8, w, 32, liquid_style() ? 16u : 6u,
+                          hover_mix(0x20FFFFFFu, 0x40FFFFFFu, hover));
+        char more[12];
+        strcpy(more, "+");
+        net_append_uint(more, sizeof(more), layout.total - layout.shown);
+        wm_text(x + (w - (int32_t)moswm_text_width(more, 2)) / 2, top + 16,
+                more, 0xFFEAF2F8u, aero ? 0xA0000000u : 0u, 2);
     }
     if (!count)
         wm_text(60, top + 16, "MOSdesk", 0x80EAF2F8u, 0, 2);
@@ -6549,6 +6786,11 @@ static void draw_taskbar(const syscall_window_info_t* windows,
         int32_t mx, my, mw, mh;
         start_menu_bounds(&mx, &my, &mw, &mh);
         uint32_t row_text = 0xFFF2F6F9u, label_color = accent;
+        char user[MOSDESK_USERNAME_SIZE];
+        fit_text_px(user, sizeof(user), desktop_settings.username[0]
+                        ? desktop_settings.username : "MOSdesk",
+                    mw - 110, 2u);
+        char initial[2] = {launcher_upper(user[0]), 0};
         if (aero) {
             /* Windows 7 style: a glass frame around a white list. */
             fill_rounded_rect(mx - 5, my - 3, mw + 10, mh + 10, 12,
@@ -6564,8 +6806,9 @@ static void draw_taskbar(const syscall_window_info_t* windows,
             fill_rounded_rect(mx + 12, my + 12, 30, 30, 15, accent);
             fill_gradient_rounded(mx + 15, my + 13, 24, 13, 7u, 0xA0FFFFFFu,
                                   0x10FFFFFFu);
-            wm_text(mx + 20, my + 19, "M", 0xFFFFFFFFu, 0x80000000u, 2);
-            wm_text(mx + 52, my + 10, "MOSdesk", 0xFFFFFFFFu, 0xA0000000u, 2);
+            wm_text(mx + 27 - (int32_t)moswm_text_width(initial, 2) / 2,
+                    my + 19, initial, 0xFFFFFFFFu, 0x80000000u, 2);
+            wm_text(mx + 52, my + 10, user, 0xFFFFFFFFu, 0xA0000000u, 2);
             wm_text(mx + 52, my + 30, "Minimal-OS", 0xFFE4EEF6u,
                     0xA0000000u, 1);
             row_text = 0xFF1E2A36u;
@@ -6579,17 +6822,40 @@ static void draw_taskbar(const syscall_window_info_t* windows,
         fill_rounded_rect(mx + 1, my + 1, mw - 2, mh - 2, 7, 0xFF1D2125u);
         }
         fill_rounded_rect(mx + 12, my + 12, 30, 30, 15, accent);
-        wm_text(mx + 20, my + 19, "M", 0xFFFFFFFFu, 0, 2);
-        wm_text(mx + 52, my + 10, "MOSdesk", 0xFFF2F6F9u, 0, 2);
+        wm_text(mx + 27 - (int32_t)moswm_text_width(initial, 2) / 2, my + 19,
+                initial, 0xFFFFFFFFu, 0, 2);
+        wm_text(mx + 52, my + 10, user, 0xFFF2F6F9u, 0, 2);
         wm_text(mx + 52, my + 30, "Minimal-OS", 0xFF9BAFBCu, 0, 1);
         fill_rect(mx + 18, my + 56, mw - 36, 1, 0xFF353C42u);
         }
-        wm_text(mx + 18, my + 72, "SYSTEM", label_color, 0, 1);
+        {
+            /* What is typed goes here, without clicking it first. */
+            int32_t sx = mx + 14, sy = my + LAUNCHER_SEARCH_Y, sw = mw - 28;
+            uint32_t round = liquid_style() ? 16u : aero ? 3u : 6u;
+            fill_rounded_rect(sx, sy, sw, LAUNCHER_SEARCH_H, round,
+                              aero ? 0xFFAFC1D3u
+                              : launcher_query_length ? accent : 0xFF3A4249u);
+            fill_rounded_rect(sx + 1, sy + 1, sw - 2, LAUNCHER_SEARCH_H - 2,
+                              round - 1u, aero ? 0xFFFFFFFFu : 0xFF14171Au);
+            char typed[sizeof(launcher_query)];
+            fit_text_px(typed, sizeof(typed), launcher_query, sw - 30, 2u);
+            wm_text(sx + 11, sy + 9, launcher_query_length ? typed
+                                                           : "Type to search",
+                    launcher_query_length ? row_text : 0xFF7F8E99u, 0, 2);
+            if (launcher_query_length)
+                fill_rect(sx + 13 + (int32_t)moswm_text_width(typed, 2u),
+                          sy + 7, 1, 18, accent);
+        }
+        wm_text(mx + 18, my + LAUNCHER_TOP - 20, launcher_query_length
+                ? "RESULTS" : "SYSTEM", label_color, 0, 1);
+        if (!launcher_count)
+            wm_text(mx + 18, my + LAUNCHER_TOP + 10, "No program with that name",
+                    row_text, 0, 2);
         int32_t list_top, list_bottom;
         launcher_list_area(&list_top, &list_bottom);
         int32_t max_scroll = launcher_max_scroll();
         if (launcher_scroll > max_scroll) launcher_scroll = max_scroll;
-        if (launcher_count > launcher_pinned)
+        if (launcher_count > launcher_pinned && !launcher_query_length)
             wm_text(mx + 18, list_top - 22, "APPLICATIONS", label_color, 0, 1);
         rect_t saved_clip = clip;
         for (uint32_t row = 0; row < launcher_count; row++) {
@@ -6620,6 +6886,10 @@ static void draw_taskbar(const syscall_window_info_t* windows,
             }
             uint32_t row_hover = hover_amount(positioned_hover_key(
                 HOVER_KEY_START_ROW, 0, launcher_scroll, row));
+            if (row == launcher_selected ||
+                (launcher_query_length && !row &&
+                 launcher_selected == UINT32_MAX))
+                row_hover = 255u;       /* what Enter opens */
             if (row_hover && aero) {
                 fill_gradient_rounded(mx + 12, row_y, mw - 24, 36, 3u,
                                       hover_alpha(0xFFF2F8FEu, row_hover),
@@ -6675,7 +6945,8 @@ static void draw_taskbar(const syscall_window_info_t* windows,
         /* Fitted, because the fallback bitmap font is wider than the menu. */
         char hint[48];
         fit_text_px(hint, sizeof(hint),
-                    max_scroll > 0 && launcher_scroll < max_scroll
+                    launcher_query_length ? "Enter opens it, Esc clears"
+                    : max_scroll > 0 && launcher_scroll < max_scroll
                         ? "Scroll for more applications"
                         : "Right-click an app to add it to the desktop",
                     mw - 36, 1);
@@ -6791,6 +7062,34 @@ static void menu_show_for_clock(void) {
     menu_show(CLICK_ACTION_NONE, "");
 }
 
+/* The windows without a button of their own, above the "+N" button. */
+static void menu_show_for_windows(const syscall_window_info_t* windows,
+                                  uint64_t count) {
+    static char titles[MAX_WINDOWS][32];
+    taskbar_layout_t layout = taskbar_windows(count);
+    menu_item_count = 0;
+    for (uint32_t i = layout.shown, n = 0; i < layout.total; i++, n++) {
+        fit_text_px(titles[n], sizeof(titles[n]), windows[i].title,
+                    MENU_WIDTH - 54, 1u);
+        menu_window_ids[n] = windows[i].id;
+        menu_add((menu_action_t)(MENU_ACTION_WINDOW + n), titles[n],
+                 standard_window_icon(windows[i].id), false, true);
+    }
+    menu_show(CLICK_ACTION_NONE, "");
+    int32_t top = (int32_t)display.height - (int32_t)TASKBAR_HEIGHT - 4 -
+                  menu_height();
+    menu_y = top < 4 ? 4 : top;
+}
+
+static const cached_window_t* menu_window_entry(menu_action_t action) {
+    if (action < MENU_ACTION_WINDOW || action >= MENU_ACTION_WINDOW_LAST)
+        return NULL;
+    uint32_t id = menu_window_ids[action - MENU_ACTION_WINDOW];
+    for (uint32_t i = 0; i < MAX_WINDOWS; i++)
+        if (cache[i].id == id) return &cache[i];
+    return NULL;
+}
+
 static void menu_show_for_power(void) {
     menu_item_count = 0;
     menu_add(MENU_ACTION_SHUTDOWN, "Shut down", MOSWM_ICON_COMPUTER, false, true);
@@ -6803,6 +7102,8 @@ static void menu_show_for_desktop(void) {
     menu_add(MENU_ACTION_FILES, "Open Files", MOSWM_ICON_FOLDER, false, true);
     menu_add(MENU_ACTION_WALLPAPERS, "Change wallpaper", MOSWM_ICON_IMAGE,
              false, true);
+    menu_add(MENU_ACTION_DISPLAY_SETTINGS, "Display settings",
+             MOSWM_ICON_COMPUTER, false, true);
     menu_add(MENU_ACTION_SETTINGS, "Settings", MOSWM_ICON_SETTINGS, false,
              true);
     menu_add(MENU_ACTION_REFRESH, "Refresh desktop", MOSWM_ICON_REFRESH,
@@ -6873,7 +7174,12 @@ static void draw_context_menu(void) {
                                           (accent & 0x00FFFFFFu),
                                           item_hover));
         }
-        wm_icon(menu_x + 8 + (aero ? 0 : 5), y + 6, item->icon, 18u);
+        const cached_window_t* window = menu_window_entry(item->action);
+        if (window && window->has_icon)
+            draw_custom_icon(window->icon_pixels, menu_x + 8 + (aero ? 0 : 5),
+                             y + 6, 18u);
+        else
+            wm_icon(menu_x + 8 + (aero ? 0 : 5), y + 6, item->icon, 18u);
         wm_text(menu_x + 42, y + 10, item->label,
                 aero ? (item->enabled ? 0xFF000000u : 0xFF8D8D8Du)
                      : (item->enabled ? 0xFFF2F6F9u : 0xFF6F7C86u), 0, 1u);
@@ -7012,6 +7318,10 @@ static void picker_open(bool move, const char* source) {
 }
 
 static void close_dialog(void) {
+    if (dialog_kind == DIALOG_DISPLAY) {
+        display_answer(false);
+        return;
+    }
     dialog_kind = DIALOG_NONE;
     wm_free(picker_folders);
     picker_folders = NULL;
@@ -7177,6 +7487,10 @@ static void draw_dialog(void) {
     if (dialog_kind == DIALOG_NONE) return;
     if (dialog_kind == DIALOG_PICK_FOLDER) {
         draw_picker();
+        return;
+    }
+    if (dialog_kind == DIALOG_DISPLAY) {
+        draw_display_question();
         return;
     }
     int32_t x, y, width, height;
@@ -7364,6 +7678,10 @@ static void dialog_confirm(void) {
         picker_confirm();
         return;
     }
+    if (dialog_kind == DIALOG_DISPLAY) {
+        display_answer(true);
+        return;
+    }
     if (dialog_kind == DIALOG_DELETE) {
         if (!path_parent(parent, sizeof(parent), dialog_path) ||
             !fs_delete_tree(dialog_path, 0)) {
@@ -7431,7 +7749,7 @@ static void dialog_key(const syscall_input_event_t* input) {
         if (input->key == 42u) picker_go_up();
         return;
     }
-    if (dialog_kind == DIALOG_DELETE) return;
+    if (dialog_kind == DIALOG_DELETE || dialog_kind == DIALOG_DISPLAY) return;
     if (input->key == 42u) {
         if (dialog_length) dialog_text[--dialog_length] = '\0';
         dialog_error[0] = '\0';
@@ -7467,7 +7785,7 @@ static void dialog_click(void) {
 
 /* Opens MOSdesk Settings, optionally on a named page ("wallpaper"). */
 static void open_settings(const char* page) {
-    const char* settings_path = "0:/programs/mosdesk/mosdesk.run";
+    const char* settings_path = SETTINGS_PROGRAM;
     const char* arguments[1] = {page};
     if ((int64_t)mos_syscall3(SYS_EXEC, (uint64_t)(uintptr_t)settings_path,
             page ? (uint64_t)(uintptr_t)arguments : 0, page ? 1u : 0u) < 0)
@@ -7516,6 +7834,13 @@ static void paste_into(const char* directory) {
 
 static void run_menu_action(menu_action_t action) {
     char parent[BROWSER_PATH_SIZE];
+    if (action >= MENU_ACTION_WINDOW && action < MENU_ACTION_WINDOW_LAST) {
+        syscall_window_info_t info;
+        if (mos_window_get_info(menu_window_ids[action - MENU_ACTION_WINDOW],
+                                &info) == SYS_SUCCESS)
+            activate_window(&info);
+        return;
+    }
     switch (action) {
         case MENU_ACTION_OPEN:
             if (menu_target == CLICK_ACTION_NONE) open_file(menu_path, false, true);
@@ -7574,6 +7899,9 @@ static void run_menu_action(menu_action_t action) {
             break;
         case MENU_ACTION_SETTINGS:
             open_settings(NULL);
+            break;
+        case MENU_ACTION_DISPLAY_SETTINGS:
+            open_settings("display");
             break;
         case MENU_ACTION_TIME_SETTINGS:
             open_settings("time");
@@ -8305,6 +8633,8 @@ static uint64_t compute_scene_signature(const syscall_window_info_t* windows,
     return hash;
 }
 
+#include "wm_switcher.h"
+
 static bool window_shown(const syscall_window_info_t* info) {
     return (info->flags & SYSCALL_WINDOW_VISIBLE) &&
            !(info->flags & SYSCALL_WINDOW_MINIMIZED);
@@ -8349,10 +8679,14 @@ static void draw_scene(const syscall_window_info_t* windows, uint64_t count) {
         }
         draw_ghosts();
         debug_lap(PROFILE_WINDOW_DRAW);
-        if (!fullscreen_front(windows, count)) draw_taskbar(windows, count);
+        if (!fullscreen_front(windows, count)) {
+            draw_taskbar(windows, count);
+            draw_taskbar_tip(windows, count);
+        }
         popup_layer_begin(POPUP_CONTEXT);
         draw_context_menu();
         popup_layer_end(POPUP_CONTEXT);
+        draw_switcher(windows, count);
         draw_dialog();
     }
     draw_debug_overlay();
@@ -8375,6 +8709,8 @@ typedef enum {
     REGION_NET_MENU,
     REGION_CONTEXT_MENU,
     REGION_OVERLAY,
+    REGION_TIP,
+    REGION_SWITCHER,
     REGION_COUNT
 } scene_region_t;
 
@@ -9293,7 +9629,8 @@ static void anim_remember_windows(const syscall_window_info_t* windows,
     }
 }
 
-static void scene_regions(region_state_t* regions) {
+static void scene_regions(const syscall_window_info_t* windows,
+                          uint64_t count, region_state_t* regions) {
     uint64_t hash = 0xCBF29CE484222325ull;
     hash = hash_u64(hash, ((uint64_t)start_menu_open << 32) | hover_taskbar);
     hash = hash_u64(hash, (uint64_t)(uint32_t)launcher_scroll);
@@ -9328,7 +9665,9 @@ static void scene_regions(region_state_t* regions) {
     regions[REGION_START_MENU].signature =
         (((uint64_t)start_menu_open << 32) | hover_start_row) ^
         ((uint64_t)(uint32_t)launcher_scroll << 40) ^
-        ((uint64_t)launcher_dragging << 31);
+        ((uint64_t)launcher_dragging << 31) ^
+        hash_text(hash_u64(0xCBF29CE484222325ull, launcher_selected),
+                  launcher_query);
     regions[REGION_START_MENU].area = (rect_t){0};
     if (start_menu_open) {
         int32_t x, y, width, height;
@@ -9343,9 +9682,11 @@ static void scene_regions(region_state_t* regions) {
     if (menu_open) {
         hash = hash_u64(hash, ((uint64_t)(uint32_t)menu_x << 32) |
                               (uint32_t)menu_y);
-        for (uint32_t i = 0; i < menu_item_count; i++)
+        for (uint32_t i = 0; i < menu_item_count; i++) {
             hash = hash_u64(hash, ((uint64_t)menu_items[i].action << 1) |
                                   menu_items[i].enabled);
+            hash = hash_text(hash, menu_items[i].label);
+        }
         /* Wide enough for the Liquid Glass menu's shadow. */
         regions[REGION_CONTEXT_MENU].area = (rect_t){
             menu_x - 6, menu_y - 2, menu_x + MENU_WIDTH + 6,
@@ -9357,6 +9698,15 @@ static void scene_regions(region_state_t* regions) {
         ((uint64_t)debug_fps << 33) | ((uint64_t)debug_profiler << 32) |
         debug_generation;
     regions[REGION_OVERLAY].area = debug_overlay_rect();
+
+    regions[REGION_TIP].area = fullscreen_front(windows, count)
+        ? (rect_t){0} : taskbar_tip(windows, count);
+    regions[REGION_TIP].signature = hash_text(
+        hash_bytes(0xCBF29CE484222325ull, &regions[REGION_TIP].area,
+                   sizeof(rect_t)),
+        regions[REGION_TIP].area.right ? taskbar_tip_text : "");
+    regions[REGION_SWITCHER].signature = switcher_signature();
+    regions[REGION_SWITCHER].area = switcher_area();
 }
 
 /* Works out what has to be repainted. With the layout unchanged that is
@@ -9428,7 +9778,7 @@ static void render(const syscall_window_info_t* windows, uint64_t count) {
     rect_t desktop_changed[2];
     uint32_t desktop_changed_count = update_desktop_layer(desktop_changed);
     region_state_t regions[REGION_COUNT];
-    scene_regions(regions);
+    scene_regions(windows, count, regions);
     uint64_t signature = compute_scene_signature(windows, count);
     collect_damage(windows, count, signature != scene_signature, regions,
                    desktop_changed, desktop_changed_count);
@@ -9616,8 +9966,26 @@ static void focus_window(syscall_window_info_t* info) {
     focused_id = info->id;
 }
 
+/* Brings a window to the front, out of the panel if it is minimized. */
+static void activate_window(syscall_window_info_t* info) {
+    if (info->flags & SYSCALL_WINDOW_MINIMIZED) {
+        cached_window_t* entry = cache_for(info->id);
+        if (entry && set_window_mode(info, entry, MODE_NORMAL))
+            post_simple_event(info->id, SYSCALL_WINDOW_EVENT_RESTORED);
+        else
+            strcpy(status_message, "Unable to restore window");
+    }
+    syscall_window_info_t current;
+    if (mos_window_get_info(info->id, &current) == SYS_SUCCESS)
+        focus_window(&current);
+}
+
 static void request_close(syscall_window_info_t* info) {
     if (!info) return;
+    if (info->id == browser_window_id) {        /* Files is mosWM's own */
+        browser_close();
+        return;
+    }
     post_simple_event(info->id, SYSCALL_WINDOW_EVENT_CLOSE_REQUEST);
 }
 
@@ -9838,25 +10206,14 @@ static void on_mouse_down(syscall_window_info_t* windows, uint64_t count) {
     if ((uint32_t)cursor_y >= taskbar_y) {
         last_click_valid = false;
         if (cursor_x < 44) {
-            start_menu_open = !start_menu_open;
-            launcher_scroll = 0;
+            launcher_open(!start_menu_open);
             return;
         }
-        uint32_t index = cursor_x >= 60
-            ? ((uint32_t)cursor_x - 60u) / 180u : UINT32_MAX;
-        if (cursor_x >= 60 && index < count) {
-            syscall_window_info_t* info = &windows[index];
-            if (info->flags & SYSCALL_WINDOW_MINIMIZED) {
-                cached_window_t* entry = cache_for(info->id);
-                if (entry && set_window_mode(info, entry, MODE_NORMAL))
-                    post_simple_event(info->id, SYSCALL_WINDOW_EVENT_RESTORED);
-                else
-                    strcpy(status_message, "Unable to restore window");
-            }
-            syscall_window_info_t current;
-            if (mos_window_get_info(info->id, &current) == SYS_SUCCESS)
-                focus_window(&current);
-        }
+        start_menu_open = false;
+        taskbar_layout_t layout = taskbar_windows(count);
+        uint32_t index = taskbar_button_at(&layout, cursor_x);
+        if (index == TASKBAR_MORE) menu_show_for_windows(windows, count);
+        else if (index != TASKBAR_NONE) activate_window(&windows[index]);
         return;
     }
 
@@ -10008,8 +10365,11 @@ static void update_hover(syscall_window_info_t* windows, uint64_t count) {
             else net_icon_rect(&x, &y);
             area = (rect_t){x - 6, top, x + 52, bottom};
         } else if (hover_taskbar) {
-            int32_t x = 60 + (int32_t)(hover_taskbar - 1u) * 180;
-            area = (rect_t){x - 2, top, x + 180, bottom};
+            taskbar_layout_t layout = taskbar_windows(count);
+            int32_t x = taskbar_button_x(&layout,
+                hover_taskbar == MORE_TASKBAR_HOVER ? TASKBAR_MORE
+                                                    : hover_taskbar - 1u);
+            area = (rect_t){x - 2, top, x + layout.step, bottom};
         }
         hover_track(HOVER_KEY_TASKBAR | hover_taskbar, area);
     }
@@ -10100,9 +10460,11 @@ static void update_hover_state(syscall_window_info_t* windows,
             hover_taskbar = SOUND_TASKBAR_HOVER;
         } else if (net_icon_hit(cursor_x, cursor_y)) {
             hover_taskbar = NET_TASKBAR_HOVER;
-        } else if (cursor_x >= 60 && (uint32_t)(cursor_x - 60) % 180u < 176u) {
-            uint32_t index = (uint32_t)(cursor_x - 60) / 180u;
-            if (index < count) hover_taskbar = index + 1u;
+        } else {
+            taskbar_layout_t layout = taskbar_windows(count);
+            uint32_t index = taskbar_button_at(&layout, cursor_x);
+            if (index == TASKBAR_MORE) hover_taskbar = MORE_TASKBAR_HOVER;
+            else if (index != TASKBAR_NONE) hover_taskbar = index + 1u;
         }
         return;
     }
@@ -10304,6 +10666,84 @@ static void deliver_key(uint8_t key, bool down, uint8_t mods,
     }
 }
 
+/* The desktop's own keys, whatever window has the focus. True when the key
+ * was one of them. */
+static bool shortcut_key(const syscall_input_event_t* input,
+                         syscall_window_info_t* windows, uint64_t count) {
+    static bool windows_key;        /* held, and no other key yet */
+    bool down = input->type == SYSCALL_INPUT_KEY_DOWN;
+    bool alt = (input->mods & SYSCALL_INPUT_MOD_ALT) != 0;
+    uint8_t key = input->key;
+    if (key == 0xE3u || key == 0xE7u) {
+        if (!down && windows_key) launcher_open(!start_menu_open);
+        windows_key = down;
+        return true;
+    }
+    if (down) windows_key = false;
+
+    if (switcher_open) {
+        if (!down && (key == 0xE2u || key == 0xE6u)) {
+            /* The window that had the focus sees Alt go up first. */
+            deliver_key(key, false, input->mods, input->time_ms, false);
+            switcher_choose(windows, count);
+        } else if (down && key == 43u) {
+            switcher_step(windows, count,
+                          (input->mods & SYSCALL_INPUT_MOD_SHIFT) != 0);
+        } else if (down && (key == 79u || key == 80u)) {    /* arrows */
+            switcher_step(windows, count, key == 80u);
+        } else if (down && key == 41u) {
+            switcher_open = false;
+        } else if (key >= 0xE0u) {
+            repeat_mods = input->mods;
+        }
+        return true;
+    }
+    if (down && alt && key == 43u) {
+        repeat_key = 0;
+        switcher_step(windows, count,
+                      (input->mods & SYSCALL_INPUT_MOD_SHIFT) != 0);
+        return true;
+    }
+    if (down && alt && key == 61u) {        /* F4 */
+        repeat_key = 0;
+        for (uint64_t i = 0; i < count; i++)
+            if (windows[i].id == focused_id) request_close(&windows[i]);
+        return true;
+    }
+
+    if (!start_menu_open || !down || key >= 0xE0u) return false;
+    if (key == 41u) {                       /* Esc */
+        bool searching = launcher_query_length != 0;
+        launcher_open(searching);
+    } else if (key == 81u || key == 82u) {
+        launcher_select(key == 81u ? 1 : -1);
+    } else if (key == 40u || key == 88u) {
+        launcher_build();
+        uint32_t item = launcher_selected;
+        if (item == UINT32_MAX && launcher_query_length) item = 0;
+        if (item < launcher_count) {
+            start_menu_open = false;
+            launcher_activate(item, false);
+        }
+    } else {
+        char character = (char)mos_syscall3(SYS_USB, SYS_USB_KEY_TO_ASCII,
+            key, mosdesk_usb_modifiers(input->mods));
+        if (key == 42u) {
+            if (launcher_query_length) launcher_query_length--;
+        } else if (character >= 32 && character <= 126 &&
+                   (launcher_query_length || character != ' ') &&
+                   launcher_query_length + 1u < sizeof(launcher_query)) {
+            launcher_query[launcher_query_length++] = character;
+        } else {
+            return true;
+        }
+        launcher_query[launcher_query_length] = '\0';
+        launcher_selected = UINT32_MAX;
+        launcher_scroll = 0;
+    }
+    return true;
+}
+
 static void route_input(const syscall_input_event_t* input,
                         syscall_window_info_t* windows, uint64_t count) {
     if (input->type == SYSCALL_INPUT_MOUSE_MOVE) debug_mouse_events++;
@@ -10376,6 +10816,15 @@ static void route_input(const syscall_input_event_t* input,
         previous_buttons = input->buttons;
         if (dialog_kind != DIALOG_NONE) {
             if (!was_down && is_down) dialog_click();
+            return;
+        }
+        if (switcher_open) {
+            if (!was_down && is_down) {
+                uint32_t tile = switcher_tile_at(cursor_x, cursor_y);
+                if (tile != UINT32_MAX) switcher_at = tile;
+                if (tile != UINT32_MAX) switcher_choose(windows, count);
+                else switcher_open = false;
+            }
             return;
         }
         if (menu_open) {
@@ -10496,6 +10945,7 @@ static void route_input(const syscall_input_event_t* input,
                 open_note(false, "Unable to open Tasks", true);
             return;
         }
+        if (shortcut_key(input, windows, count)) return;
         if (menu_open) {
             if (input->type == SYSCALL_INPUT_KEY_DOWN && input->key == 41u)
                 menu_open = false;
@@ -10563,11 +11013,12 @@ static void status_message_tick(void) {
     }
 }
 
+#include "wm_display.h"
+
 /* Called once a frame: when the window with the keyboard focus goes away (a
  * pop-up that was closed), the one used before it gets the focus back. */
-#define FOCUS_HISTORY 8u
 static void focus_history_tick(syscall_window_info_t* windows, uint64_t count) {
-    static uint32_t history[FOCUS_HISTORY];     /* newest first */
+    uint32_t* history = focus_history;
     if (!focused_id && history[0]) {
         for (uint64_t i = 0; i < count; i++)
             if (windows[i].id == history[0]) return;    /* still there */
@@ -10626,6 +11077,8 @@ static void cleanup(void) {
     wallpaper_source = NULL;
     wm_free(glass_source);
     glass_source = NULL;
+    wm_free(scale_rows);
+    scale_rows = NULL;
     wm_free(font_regular_data);
     font_regular_data = NULL;
     wm_free(font_medium_data);
@@ -10657,29 +11110,12 @@ int main(void) {
         return 1;
     }
     mos_register_cleanup(cleanup_and_exit);
-    if (mos_graphics_info(&display) != SYS_SUCCESS ||
-        display.pixel_format != SYS_GRAPHICS_PIXEL_FORMAT_ARGB8888 ||
-        display.width < 320 || display.height < TASKBAR_HEIGHT + 120u ||
-        (size_t)display.width > SIZE_MAX / display.height / sizeof(uint32_t)) {
-        log_message("mosWM: unsupported display size\n");
-        cleanup();
-        return 1;
-    }
-    canvas = wm_malloc((size_t)display.width * display.height *
-                       sizeof(uint32_t));
-    if (!canvas) {
-        log_message("mosWM: unable to allocate compositor surface\n");
-        cleanup();
-        return 1;
-    }
-    wallpaper = wm_malloc((size_t)display.width * display.height *
-                          sizeof(uint32_t));
-    if (wallpaper)
-        desktop_layer = wm_malloc((size_t)display.width * display.height *
-                                  sizeof(uint32_t));
-    cursor_x = (int32_t)(display.width / 2u);
-    cursor_y = (int32_t)(display.height / 2u);
     load_desktop_settings();
+    if (!display_open()) {
+        log_message("mosWM: unsupported display size, or out of memory\n");
+        cleanup();
+        return 1;
+    }
     sound_restore();         /* saved volume, mute and output */
     if (mos_syscall3(SYS_IS_DIR,
             (uint64_t)(uintptr_t)MOSDESK_USERS_PATH, 0, 0) != 1u &&
@@ -10715,6 +11151,7 @@ int main(void) {
             settings_poll_frames = 0;
             load_desktop_settings();
         }
+        display_tick(settings_poll_frames == 0u);
         debug_lap(PROFILE_SETTINGS);
         browser_drain_events();
         browser_render();
@@ -10728,10 +11165,13 @@ int main(void) {
         remove_missing_cache(windows, count);
         sync_window_modes(windows, count);
         focused_id = 0;
-        for (uint64_t i = 0; i < count; i++) {
-            cached_window_t* entry = cache_for(windows[i].id);
+        /* First, so that a new window keeps the focus it is given below when
+         * the old one comes after it in the list. */
+        for (uint64_t i = 0; i < count; i++)
             if (windows[i].flags & SYSCALL_WINDOW_FOCUSED)
                 focused_id = windows[i].id;
+        for (uint64_t i = 0; i < count; i++) {
+            cached_window_t* entry = cache_for(windows[i].id);
             /* A window that has just appeared takes the keyboard focus. */
             if (entry && !entry->announced) {
                 entry->announced = true;
@@ -10740,6 +11180,7 @@ int main(void) {
                     focus_window(&windows[i]);
             }
             refresh_window_icon(entry, refresh_icons);
+            use_program_icon(entry, windows[i].owner_pid);
             /* Closed or resized since the list was read: the next frame has
              * it right. Only a window that keeps failing is worth a word. */
             if (entry && refresh_frame(entry, &windows[i]))
@@ -10748,6 +11189,7 @@ int main(void) {
                 strcpy(status_message, "Unable to read a window surface");
         }
         focus_history_tick(windows, count);
+        switcher_tick(windows, count);
         debug_lap(PROFILE_WINDOWS);
 
         uint64_t event_count = mos_input_read(input, 32, 0, NULL);

@@ -4,6 +4,7 @@
 
 #include "ttrend.h"
 #include "minimalos.h"
+#include "display.h"
 #include "window.h"
 #include "stdlib.h"
 #include "string.h"
@@ -29,7 +30,8 @@
 #define PAGE_ABOUT 6u
 #define PAGE_TIME 7u
 #define PAGE_ANIMATIONS 8u
-#define PAGE_COUNT 9u
+#define PAGE_DISPLAY 9u
+#define PAGE_COUNT 10u
 
 #define WALLPAPER_DIRECTORY "0:/programs/mosWM/assets/wallpapers"
 #define THUMB_WIDTH 96u
@@ -75,7 +77,7 @@ static uint32_t photo_count;
 static bool photos_loaded;
 
 static const uint32_t nav_order[PAGE_COUNT] = {
-    PAGE_APPEARANCE, PAGE_ANIMATIONS, PAGE_MOUSE, PAGE_CURSOR, PAGE_LOGIN,
+    PAGE_APPEARANCE, PAGE_DISPLAY, PAGE_ANIMATIONS, PAGE_MOUSE, PAGE_CURSOR, PAGE_LOGIN,
     PAGE_DESKTOP, PAGE_TIME, PAGE_DEBUG, PAGE_ABOUT
 };
 /* Scroll offset of the Time page (Appearance has appearance_scroll). */
@@ -83,6 +85,8 @@ static int32_t time_scroll;
 static int32_t animations_scroll;
 static int32_t animations_page_height(void);
 static int32_t time_page_height(void);
+static int32_t display_page_height(void);
+static int32_t display_scroll;
 static ttrend_font_t small_font = {1, 1, 0, 0};
 static ttrend_font_t large_font = {2, 1, 1, 0};
 static ttrend_font_t loaded_font;
@@ -610,11 +614,13 @@ static int32_t scroll_track_length(void) {
 /* The scrolling page shown now: Appearance or Time. */
 static int32_t page_height(void) {
     if (category == PAGE_ANIMATIONS) return animations_page_height();
+    if (category == PAGE_DISPLAY) return display_page_height();
     return category == PAGE_TIME ? time_page_height()
                                  : appearance_page_height();
 }
 static int32_t* page_scroll(void) {
     if (category == PAGE_ANIMATIONS) return &animations_scroll;
+    if (category == PAGE_DISPLAY) return &display_scroll;
     return category == PAGE_TIME ? &time_scroll : &appearance_scroll;
 }
 static int32_t page_max_scroll(void) {
@@ -998,6 +1004,7 @@ static void draw_settings_message(void) {
 }
 
 static void draw_animations_page(void);
+static void draw_display_page(void);
 
 static void draw_window(void) {
     ui_anim_frame();
@@ -1010,8 +1017,11 @@ static void draw_window(void) {
         time_scroll = page_max_scroll();
     if (category == PAGE_ANIMATIONS && animations_scroll > page_max_scroll())
         animations_scroll = page_max_scroll();
+    if (category == PAGE_DISPLAY && display_scroll > page_max_scroll())
+        display_scroll = page_max_scroll();
     if (category == PAGE_APPEARANCE) draw_appearance_page();
     else if (category == PAGE_ANIMATIONS) draw_animations_page();
+    else if (category == PAGE_DISPLAY) draw_display_page();
     else if (category == PAGE_ABOUT) draw_about_page();
     else if (category == PAGE_TIME) draw_time_page();
 
@@ -1019,10 +1029,11 @@ static void draw_window(void) {
     static const moswm_file_icon_t nav_icons[PAGE_COUNT] = {
         MOSWM_ICON_APPEARANCE, MOSWM_ICON_MOUSE, MOSWM_ICON_POINTER,
         MOSWM_ICON_LOCK, MOSWM_ICON_DESKTOP, MOSWM_ICON_TERMINAL,
-        MOSWM_ICON_INFO, MOSWM_ICON_NETWORK, MOSWM_ICON_VIDEO};
+        MOSWM_ICON_INFO, MOSWM_ICON_NETWORK, MOSWM_ICON_VIDEO,
+        MOSWM_ICON_COMPUTER};
     static const char* const nav_names[PAGE_COUNT] = {
         "Appearance", "Mouse", "Cursor", "Login", "Desktop", "Debug",
-        "About", "Date & time", "Animations"};
+        "About", "Date & time", "Animations", "Display"};
     fill_rect(0, 0, (int32_t)NAV_WIDTH, (int32_t)surface.height,
               0xFFE6EAEDu);
     /* Hover fades in and out; the selection glides to the chosen row. */
@@ -1054,7 +1065,7 @@ static void draw_window(void) {
         draw_text(58, row + 15, nav_names[page], 0xFF34434Cu, false);
     }
     fill_rect(0, 0, (int32_t)NAV_WIDTH, NAV_TOP - 4, 0xFFE6EAEDu);
-    draw_text(16, 15, "MOSdesk Settings", 0xFF273640u, true);
+    draw_text(16, 15, "Settings", 0xFF273640u, true);
     if (nav_max_scroll() > 0) {
         int32_t track = (int32_t)surface.height - NAV_TOP - 8;
         int32_t thumb = track * track /
@@ -1079,6 +1090,11 @@ static void draw_window(void) {
     }
     if (category == PAGE_TIME) {
         draw_text(content_left(), 15, "Date & time", 0xFF273640u, true);
+        draw_settings_message();
+        return;
+    }
+    if (category == PAGE_DISPLAY) {
+        draw_text(content_left(), 15, "Display", 0xFF273640u, true);
         draw_settings_message();
         return;
     }
@@ -1715,6 +1731,8 @@ static void animations_page_mouse(int32_t x, int32_t y, bool pressed) {
     last_save_ms = ui_uptime();
 }
 
+#include "display_page.h"
+
 static void handle_wheel(const syscall_window_event_t* event) {
     int32_t step = event->wheel < 0 ? 44 : -44;
     /* Over the pointer-speed slider the wheel moves the slider. */
@@ -1737,7 +1755,7 @@ static void handle_wheel(const syscall_window_event_t* event) {
         if (!time_page_wheel(event->x, event->y, event->wheel))
             scroll_page_by(step);
     } else if (category == PAGE_APPEARANCE ||
-               category == PAGE_ANIMATIONS) {
+               category == PAGE_ANIMATIONS || category == PAGE_DISPLAY) {
         scroll_page_by(step);
     }
 }
@@ -1756,11 +1774,15 @@ static void handle_mouse(const syscall_window_event_t* event) {
     int32_t y = event->y;
     if (pressed) ui_press(x, y);
     if ((category == PAGE_APPEARANCE || category == PAGE_TIME ||
-         category == PAGE_ANIMATIONS) &&
+         category == PAGE_ANIMATIONS || category == PAGE_DISPLAY) &&
         page_scroll_drag(x, y, pressed))
         return;
     if (category == PAGE_TIME) {
         time_page_mouse(x, y, pressed);
+        if (x >= (int32_t)NAV_WIDTH) return;
+    }
+    if (category == PAGE_DISPLAY) {
+        display_page_mouse(x, y, pressed);
         if (x >= (int32_t)NAV_WIDTH) return;
     }
     if (category == PAGE_ANIMATIONS) {
@@ -1858,11 +1880,13 @@ static bool mouse_changed_window(const syscall_window_event_t* event) {
     bool dragging_before = scroll_dragging, editing_before = password_editing;
     uint64_t press_before = press_ms;
     int32_t animations_before = animations_scroll;
+    int32_t display_before = display_scroll;
     uint64_t preview_before = preview_open_at;
     handle_mouse(event);
     return hover_before != nav_hover || page_before != category ||
            press_before != press_ms || animations_before != animations_scroll ||
            preview_before != preview_open_at ||
+           display_before != display_scroll ||
            scroll_before != appearance_scroll ||
            time_scroll_before != time_scroll ||
            time_ui_before != time_ui_generation ||
@@ -1952,7 +1976,11 @@ int main(int argc, char** argv) {
         } else if (argv[i] && !strcmp(argv[i], "time")) {
             /* Right-clicking the panel clock opens this page. */
             category = PAGE_TIME;
+        } else if (argv[i] && !strcmp(argv[i], "display")) {
+            /* Right-clicking the desktop offers this page. */
+            category = PAGE_DISPLAY;
         }
+    display_refresh();
 
     window_id = mos_window_create(0, 72, 56, SETTINGS_WIDTH, SETTINGS_HEIGHT,
                                   "MOSdesk Settings");
@@ -2009,6 +2037,10 @@ int main(int argc, char** argv) {
         if (category == PAGE_TIME && ++time_status_frames >= 60u) {
             time_status_frames = 0;
             needs_redraw = true;
+        }
+        if (category == PAGE_DISPLAY && ++display_poll_frames >= 20u) {
+            display_poll_frames = 0;
+            if (display_refresh()) needs_redraw = true;
         }
         /* Drawing and presenting only when something changed keeps the
          * compositor from recompositing this window every frame. */

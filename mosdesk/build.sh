@@ -32,7 +32,7 @@ BUILD_SOURCE=$(mktemp -d "$DIST/.mosdesk-build-source.XXXXXX")
 trap 'rm -rf "$BUILD_SOURCE"' EXIT HUP INT TERM
 mkdir -p "$BUILD_SOURCE/mosdesk" "$BUILD_SOURCE/mosWM" \
     "$BUILD_SOURCE/Minimal-OS-SDK"
-cp "$SCRIPT_DIR/main.c" "$SCRIPT_DIR/settings.h" "$SCRIPT_DIR/input.h" \
+cp "$SCRIPT_DIR/main.c" "$SCRIPT_DIR/display_page.h" "$SCRIPT_DIR/settings.h" "$SCRIPT_DIR/input.h" \
     "$SCRIPT_DIR/password_hash.c" "$SCRIPT_DIR/password_hash.h" \
     "$BUILD_SOURCE/mosdesk/"
 cp -R "$SCRIPT_DIR/libraries" "$BUILD_SOURCE/mosdesk/libraries"

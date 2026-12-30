@@ -208,3 +208,37 @@ uint64_t mos_window_present(uint32_t id, const uint32_t* px, uint32_t pitch, int
         memcpy(harness_frames[i] + (size_t)row * (uint32_t)w, (const uint8_t*)px + (size_t)row * pitch, (size_t)w * 4u);
     harness_windows[i].frame_version++; return 0;
 }
+
+/* One display that switches at once, like QEMU's. */
+#include "display.h"
+#include "graphics.h"
+uint64_t mos_display_info(uint32_t d, syscall_display_info_t* i) {
+    if (d) return SYS_ERR_NOTFOUND;
+    memset(i, 0, sizeof(*i));
+    i->size = sizeof(*i);
+    i->flags = SYS_DISPLAY_CAN_SWITCH | SYS_DISPLAY_CAN_SAVE;
+    i->width = harness_w;
+    i->height = harness_h;
+    strcpy(i->name, "QEMU Monitor");
+    strcpy(i->adapter, "QEMU/Bochs standard VGA");
+    return SYS_SUCCESS;
+}
+uint32_t mos_display_modes(uint32_t d, syscall_display_mode_t* m, uint32_t max) {
+    static const uint16_t sizes[][2] = {{3840, 2160}, {2560, 1440}, {1920, 1080}, {1600, 900},
+                                        {1366, 768}, {1280, 720}, {1024, 768}};
+    uint32_t n = 0;
+    for (; !d && n < 7u && n < max; n++)
+        m[n] = (syscall_display_mode_t){sizes[n][0], sizes[n][1], 0,
+            sizes[n][0] == harness_w && sizes[n][1] == harness_h ? SYS_DISPLAY_MODE_CURRENT : 0};
+    return n;
+}
+uint64_t mos_display_set(uint32_t d, uint32_t w, uint32_t h, uint32_t flags) {
+    if (d) return SYS_ERR_NOTFOUND;
+    if (flags & SYS_DISPLAY_SET_NOW) {
+        harness_w = w ? w : 1920;
+        harness_h = h ? h : 1080;
+        free(harness_fb);
+        harness_fb = NULL;
+    }
+    return SYS_SUCCESS;
+}

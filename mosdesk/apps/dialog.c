@@ -14,6 +14,7 @@
 #include "easyui.h"
 #include "string.h"
 #include "graphics.h"
+#include "../settings.h"
 #include "window.h"
 
 #define W         440
@@ -135,6 +136,11 @@ int main(int argc, char** argv) {
     syscall_graphics_info_t screen;
     if (mos_graphics_info(&screen) == SYS_SUCCESS) {
         /* Centred, a little above the middle. */
+        mosdesk_settings_t settings = mosdesk_settings_load();
+        uint32_t scale = mosdesk_display_scale(settings.display_scale,
+                                               screen.width, screen.height);
+        screen.width /= scale;
+        screen.height /= scale;
         x = ((int)screen.width - W) / 2;
         y = ((int)screen.height - height) * 2 / 5;
         if (x < 0) x = 0;
