@@ -14,6 +14,7 @@
 #include "stdio.h"
 #include "string.h"
 #include "window.h"
+#include "clipboard.h"
 #include "x86_64/user_usb.h"
 
 #define WIN_W 980u
@@ -35,7 +36,7 @@
 
 /* USB HID key codes */
 enum {
-    KEY_A = 4, KEY_D = 7, KEY_I = 12, KEY_J = 13, KEY_L = 15, KEY_Q = 20, KEY_R = 21,
+    KEY_A = 4, KEY_C = 6, KEY_V = 25, KEY_X = 27, KEY_D = 7, KEY_I = 12, KEY_J = 13, KEY_L = 15, KEY_Q = 20, KEY_R = 21,
     KEY_T = 23, KEY_W = 26, KEY_ENTER = 40, KEY_ESCAPE = 41, KEY_BACKSPACE = 42, KEY_TAB = 43,
     KEY_SPACE = 44, KEY_F5 = 62, KEY_F12 = 69, KEY_HOME = 74, KEY_PAGE_UP = 75, KEY_DELETE = 76,
     KEY_END = 77, KEY_PAGE_DOWN = 78, KEY_RIGHT = 79, KEY_LEFT = 80, KEY_DOWN = 81, KEY_UP = 82
@@ -1194,6 +1195,27 @@ static int address_cursor_at_x(int x) {
     return length;
 }
 
+/* Puts the clipboard's text into the address, without line breaks. */
+static void address_paste(void) {
+    size_t n;
+    char* text = mos_clipboard_get(&n);
+    if (!text) return;
+    if (address_select_all) {
+        address_text[0] = '\0';
+        address_cursor = address_scroll = address_select_all = 0;
+    }
+    size_t length = strlen(address_text);
+    for (size_t i = 0; i < n && length + 1 < sizeof(address_text); i++) {
+        if (text[i] < 32 || text[i] >= 127) continue;
+        if (text[i] == ' ' && !length) continue;
+        memmove(address_text + address_cursor + 1, address_text + address_cursor, length - (size_t)address_cursor + 1);
+        address_text[address_cursor++] = text[i];
+        length++;
+    }
+    free(text);
+    update_address_scroll();
+}
+
 static void address_key(const syscall_window_event_t* event) {
     int key = (int)event->key;
     if (key == KEY_ENTER) {
@@ -1243,6 +1265,19 @@ static void address_key(const syscall_window_event_t* event) {
         address_select_all = 1;
         address_cursor = (int)strlen(address_text);
         address_scroll = 0;
+        return;
+    }
+    if ((event->mods & SYSCALL_INPUT_MOD_CTRL) && (key == KEY_C || key == KEY_X)) {
+        /* the whole address: there is no selecting a part of it */
+        if (address_text[0]) mos_clipboard_set(address_text);
+        if (key == KEY_X) {
+            address_text[0] = '\0';
+            address_cursor = address_scroll = address_select_all = 0;
+        }
+        return;
+    }
+    if ((event->mods & SYSCALL_INPUT_MOD_CTRL) && key == KEY_V) {
+        address_paste();
         return;
     }
     char c = key_char(event);

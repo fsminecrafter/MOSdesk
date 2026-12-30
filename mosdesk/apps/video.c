@@ -12,19 +12,18 @@
  *
  * Space or a click on the picture: play / pause. Left / Right: 5 seconds
  * back / forward. Click or drag the line under the picture to seek.
+ * Ctrl+O opens another video; without one the start page lists what it finds.
  */
 #include "easyui.h"
 #include "audio.h"
 #include "mosmedia.h"
+#include "find_files.h"
 #include "stdlib.h"
 #include "string.h"
 
 #define BAR_H 52
+#define TOP EASYUI_TOOLBAR_HEIGHT
 #define C_BG     0xFF000000u
-#define C_BAR    0xFF15181Cu
-#define C_TEXT   0xFFF2F5F8u
-#define C_DIM    0xFF97A3AFu
-#define C_TRACK  0xFF3A424Bu
 
 static char g_path[SYSCALL_AUDIO_PATH_MAX];
 static long g_fd = -1;
@@ -32,7 +31,7 @@ static mvid_reader_t g_vid;
 static uint32_t* g_frame;           /* decoded frame, width x height */
 static int64_t g_shown = -1;        /* frame number in g_frame */
 static char g_note[96];
-static int canvas;
+static int canvas, start_page;
 
 /* Time. With sound the kernel's playback position is the clock;
  * otherwise uptime since g_clock_start. */
@@ -48,6 +47,7 @@ static uint32_t g_seek_ms;
 static int g_view_x, g_view_y, g_view_w, g_view_h;
 static uint32_t* g_xmap;
 static int g_xmap_w;
+static uint32_t g_xmap_src;         /* ... for a video this wide */
 
 static void append(char* dst, size_t size, const char* src) {
     size_t n = strlen(dst);
@@ -159,7 +159,7 @@ static void seek_to(uint32_t ms) {
 }
 
 static void layout(void) {
-    int w = easyui.width(), h = easyui.height() - BAR_H;
+    int w = easyui.width(), h = easyui.height() - BAR_H - TOP;
     if (h < 1) h = 1;
     uint32_t vw = g_vid.info.width, vh = g_vid.info.height;
     if (!vw || !vh) { g_view_w = g_view_h = 0; return; }
@@ -167,11 +167,12 @@ static void layout(void) {
     int fw = w, fh = (int)((uint64_t)vh * (uint32_t)w / vw);
     if (fh > h) { fh = h; fw = (int)((uint64_t)vw * (uint32_t)h / vh); }
     g_view_w = fw; g_view_h = fh;
-    g_view_x = (w - fw) / 2; g_view_y = (h - fh) / 2;
-    if (g_xmap_w != fw) {
+    g_view_x = (w - fw) / 2; g_view_y = TOP + (h - fh) / 2;
+    if (g_xmap_w != fw || g_xmap_src != vw) {
         free(g_xmap);
         g_xmap = (uint32_t*)malloc((size_t)(fw > 0 ? fw : 1) * 4u);
         g_xmap_w = g_xmap ? fw : 0;
+        g_xmap_src = vw;
         for (int x = 0; g_xmap && x < fw; x++) g_xmap[x] = (uint32_t)((uint64_t)x * vw / (uint32_t)fw);
     }
 }
@@ -203,39 +204,31 @@ static void seek_line(int* x0, int* x1, int* y) {
 
 static void draw(int unused) {
     (void)unused;
+    const easyui_theme_t* th = easyui.theme();
     int W = easyui.width(), H = easyui.height();
-    easyui.fillrect(0, 0, W, H - BAR_H, C_BG);
+    easyui.fillrect(0, TOP, W, H - BAR_H - TOP, C_BG);
     draw_picture();
     if (g_note[0]) {
         int tw = easyui.textwidth(g_note, 2);
-        easyui.drawtext((W - tw) / 2, (H - BAR_H) / 2 - 8, g_note, C_TEXT, 2);
+        easyui.drawtext((W - tw) / 2, TOP + (H - BAR_H - TOP) / 2 - 8, g_note, 0xFFF2F5F8u, 2);
     }
     /* Control bar: play button, seek line, time. */
-    easyui.fillrect(0, H - BAR_H, W, BAR_H, C_BAR);
+    easyui.fillrect(0, H - BAR_H, W, BAR_H, th->surface);
     int cy = H - BAR_H / 2;
     easyui.fillcircle(32, cy, 17, easyui.accent());
-    if (g_playing) {
-        easyui.fillrect(26, cy - 7, 4, 14, 0xFFFFFFFFu);
-        easyui.fillrect(34, cy - 7, 4, 14, 0xFFFFFFFFu);
-    } else {
-        /* A triangle pointing right, one column at a time. */
-        for (int x = 0; x < 13; x++) {
-            int half = 7 - x * 7 / 13;
-            easyui.fillrect(27 + x, cy - half, 1, 2 * half, 0xFFFFFFFFu);
-        }
-    }
+    easyui.drawicon(g_playing ? EASYUI_ICON_PAUSE : EASYUI_ICON_PLAY, 23, cy - 9, 18, 0xFFFFFFFFu);
     int x0, x1, ly;
     seek_line(&x0, &x1, &ly);
     uint32_t pos = g_seeking ? g_seek_ms : g_pos_ms;
     int at = duration() ? x0 + (int)((uint64_t)(x1 - x0) * pos / duration()) : x0;
-    easyui.fillroundrect(x0, ly - 2, x1 - x0, 4, 2, C_TRACK);
+    easyui.fillroundrect(x0, ly - 2, x1 - x0, 4, 2, th->track);
     easyui.fillroundrect(x0, ly - 2, at - x0, 4, 2, easyui.accent());
     easyui.fillcircle(at, ly, 7, 0xFFFFFFFFu);
     char t[32] = "";
     append_time(t, sizeof t, pos);
     append(t, sizeof t, " / ");
     append_time(t, sizeof t, duration());
-    easyui.drawtext(x1 + 16, ly - 8, t, C_DIM, 2);
+    easyui.drawtext(x1 + 18, ly - 6, t, th->muted, 1);
 }
 
 /* Shows the frame for the current time; true when it changed. */
@@ -261,6 +254,15 @@ static uint32_t seek_ms_at(int x) {
     return (uint32_t)((uint64_t)duration() * (uint32_t)(x - x0) / (uint32_t)(x1 - x0 > 0 ? x1 - x0 : 1));
 }
 
+/* Only a playing video needs a pass for every frame. */
+static void on_frame(int unused) {
+    (void)unused;
+    show_current();
+    if (!g_playing) easyui.recallfunc(EASYUI_WINDOW, ONFRAME, 0);
+}
+static void keep_time(void) { easyui.recallfunc(EASYUI_WINDOW, ONFRAME, g_playing ? on_frame : 0); }
+static void toggle(void) { play_pause(); keep_time(); }
+
 static void on_press(int unused) {
     (void)unused;
     if (!g_frame) return;
@@ -269,53 +271,52 @@ static void on_press(int unused) {
     int x0, x1, ly;
     seek_line(&x0, &x1, &ly);
     if (y >= easyui.height() - BAR_H) {
-        if (x < 56) play_pause();
+        if (x < 56) toggle();
         else if (x >= x0 - 10 && x <= x1 + 10) { g_seeking = 1; g_seek_ms = seek_ms_at(x); }
     } else {
-        play_pause();
+        toggle();
     }
     easyui.redraw();
 }
 
+static void on_mouse(int buttons) {
+    if (!g_seeking) return;
+    int x;
+    easyui.mouse(&x, 0, 0);
+    g_seek_ms = seek_ms_at(x);
+    if (!(buttons & SYSCALL_MOUSE_BTN_LEFT)) {
+        g_seeking = 0;
+        seek_to(g_seek_ms);
+    }
+    show_current();
+    easyui.redraw();
+}
+
+static void do_open(int unused);
+
 static void on_key(int value) {
-    if (!g_frame) return;
     int key = value & 0xFF;
-    if (key == EASYUI_KEY_SPACE || key == EASYUI_KEY_ENTER) play_pause();
+    if ((value >> 8) & SYSCALL_INPUT_MOD_CTRL) {
+        if (mos_syscall(SYS_USB, SYS_USB_KEY_TO_ASCII, key, 0) == 'o') do_open(0);
+        return;
+    }
+    if (!g_frame) return;
+    if (key == EASYUI_KEY_SPACE || key == EASYUI_KEY_ENTER) toggle();
     else if (key == EASYUI_KEY_LEFT) seek_to(position() > 5000u ? position() - 5000u : 0);
     else if (key == EASYUI_KEY_RIGHT) seek_to(position() + 5000u);
     else if (key == EASYUI_KEY_HOME) seek_to(0);
     else return;
+    show_current();
     easyui.redraw();
-}
-
-static void on_frame(int unused) {
-    (void)unused;
-    if (!g_frame) return;
-    int x, y, b;
-    easyui.mouse(&x, &y, &b);
-    if (g_seeking) {
-        g_seek_ms = seek_ms_at(x);
-        if (!(b & 1)) {
-            g_seeking = 0;
-            seek_to(g_seek_ms);
-        }
-        show_current();
-        easyui.redraw();
-        return;
-    }
-    int was_playing = g_playing;
-    if (show_current() || g_playing || was_playing) easyui.redraw();
 }
 
 static void on_resize(int unused) {
     (void)unused;
-    easyui.setsize(canvas, easyui.width(), easyui.height());
     layout();
 }
 
 static void on_close(int unused) {
     (void)unused;
-    if (g_has_sound) mos_audio_stop();
     easyui.quit();
 }
 
@@ -324,8 +325,23 @@ static const char* base_name(const char* path) {
     return slash ? slash + 1 : path;
 }
 
+static void close_video(void) {
+    if (g_has_sound) mos_audio_stop();
+    g_has_sound = g_playing = g_seeking = 0;
+    g_shown = -1;
+    g_pos_ms = 0;
+    g_note[0] = '\0';
+    free(g_frame);
+    g_frame = NULL;
+    mvid_close(&g_vid, app_free);
+    memset(&g_vid, 0, sizeof g_vid);
+    if (g_fd >= 0) mos_close(g_fd);
+    g_fd = -1;
+}
+
 /* Opens the video; on failure g_note says why. */
 static void open_video(const char* path) {
+    close_video();
     size_t i = 0;
     for (; path[i] && i + 1 < sizeof g_path; i++) g_path[i] = path[i];
     g_path[i] = '\0';
@@ -350,10 +366,31 @@ static void open_video(const char* path) {
     start_at(0);
 }
 
+static void show_video(void) {
+    easyui.setvisible(start_page, !g_path[0]);
+    easyui.setvisible(canvas, g_path[0] != 0);
+    easyui.settitle(g_path[0] ? base_name(g_path) : "Video");
+    layout();
+    keep_time();
+    easyui.redraw();
+}
+static void open_and_show(const char* path) {
+    char copy[SYSCALL_AUDIO_PATH_MAX];
+    strlcpy_safe(copy, path, sizeof copy);
+    open_video(copy);
+    show_video();
+}
+static void on_opened(int ok) { if (ok) open_and_show(easyui.pickedpath()); }
+static void do_open(int unused) {
+    (void)unused;
+    if (g_playing) toggle();
+    easyui.pickfile("Open a video", 0, "vid", on_opened);
+}
+static void on_found(int i) { open_and_show(easyui.getitem(start_page, i)); }
+
 int main(int argc, char** argv) {
-    int w = 800, h = 450 + BAR_H;
+    int w = 800, h = 450 + BAR_H + TOP;
     if (argc > 1 && argv[1] && argv[1][0]) open_video(argv[1]);
-    else strcpy(g_note, "Open a .vid file from Files to play it");
     if (g_frame) {
         /* The video's size, within reason. */
         uint32_t vw = g_vid.info.width, vh = g_vid.info.height;
@@ -361,21 +398,28 @@ int main(int argc, char** argv) {
         if (vh > 600u) { vw = vw * 600u / vh; vh = 600u; }
         if (vw < 400u) vw = 400u;
         w = (int)vw;
-        h = (int)vh + BAR_H;
+        h = (int)vh + BAR_H + TOP;
     }
+    easyui.setdarkmode(1);
     if (!easyui.init(g_frame ? base_name(g_path) : "Video", w, h)) return 1;
-    canvas = easyui.createcanvas(0, 0, w, h);
+    int bar = easyui.createtoolbar();
+    easyui.addtool(bar, EASYUI_ICON_OPEN, "Open", do_open);
+    start_page = easyui.createstartpage(EASYUI_ICON_FILM, "Open a video",
+        "Video plays .vid files. Pick one here, or double-click one in Files.", "Open video");
+    easyui.recallfunc(start_page, ONCLICK, do_open);
+    easyui.recallfunc(start_page, ONCHANGE, on_found);
+    if (!g_path[0]) find_files(start_page, ".vid");
+    canvas = easyui.createcanvas(0, TOP, w, h - TOP);
     easyui.setanchor(canvas, EASYUI_ANCHOR_LEFT | EASYUI_ANCHOR_RIGHT |
                              EASYUI_ANCHOR_TOP | EASYUI_ANCHOR_BOTTOM);
     easyui.recallfunc(canvas, ONDRAW, draw);
     easyui.recallfunc(canvas, ONPRESS, on_press);
     easyui.recallfunc(EASYUI_WINDOW, ONKEY, on_key);
-    easyui.recallfunc(EASYUI_WINDOW, ONFRAME, on_frame);
+    easyui.recallfunc(canvas, ONMOUSE, on_mouse);
     easyui.recallfunc(EASYUI_WINDOW, ONRESIZE, on_resize);
     easyui.recallfunc(EASYUI_WINDOW, ONCLOSE, on_close);
-    layout();
+    show_video();
     int result = easyui.run();
-    if (g_fd >= 0) mos_close(g_fd);
-    mvid_close(&g_vid, app_free);
+    close_video();
     return result;
 }

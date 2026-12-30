@@ -56,7 +56,7 @@
 #define TS          1
 #define FILE_SHOW_MAX 65536
 
-enum { K_A = 4, K_C = 6, K_L = 15, K_ENTER = 40, K_ESC = 41, K_BACKSPACE = 42,
+enum { K_A = 4, K_C = 6, K_L = 15, K_V = 25, K_ENTER = 40, K_ESC = 41, K_BACKSPACE = 42,
        K_TAB = 43, K_HOME = 74, K_PGUP = 75, K_DELETE = 76, K_END = 77,
        K_PGDN = 78, K_RIGHT = 79, K_LEFT = 80, K_DOWN = 81, K_UP = 82,
        K_KPENTER = 88 };
@@ -85,10 +85,29 @@ typedef struct {
 
 /* ------------------------------------------------------------ scrollback */
 
-typedef struct { char text[LINE_MAX]; uint32_t color; } line_t;
+typedef struct {
+    char text[LINE_MAX];
+    uint32_t color;
+    uint8_t wrapped;                 /* goes on in the next line */
+} line_t;
 
 static line_t* lines;
 static int line_first, line_count;   /* ring buffer */
+static int line_dropped;             /* lines that fell out of the ring */
+/* The selection: two ends, each a line (counted from the first ever printed)
+ * and a character. */
+typedef struct { int line, at; } spot_t;
+static spot_t sel_from, sel_to;
+static int selecting;
+static int font_id;                  /* JetBrains Mono, or easyui's own */
+#define FONT_PX 13
+static int text_w(const char* text) {
+    return font_id ? easyui.textwidthfont(text, font_id, FONT_PX) : easyui.textwidth(text, TS);
+}
+static void text_at(int x, int y, const char* text, uint32_t color) {
+    if (font_id) easyui.drawtextfont(x, y, text, color, font_id, FONT_PX);
+    else easyui.drawtext(x, y, text, color, TS);
+}
 static int scroll_back;              /* lines scrolled up from the bottom */
 static int sb_dragging, sb_grab;     /* scrollbar drag, grab offset in px */
 #define SB_W 10
@@ -135,8 +154,9 @@ static line_t* line_at(int index) {
 static line_t* new_line(void) {
     line_t* line;
     if (line_count < MAX_LINES) line = line_at(line_count++);
-    else { line = line_at(0); line_first = (line_first + 1) % MAX_LINES; }
+    else { line = line_at(0); line_first = (line_first + 1) % MAX_LINES; line_dropped++; }
     line->text[0] = '\0';
+    line->wrapped = 0;
     line->color = out_color;
     return line;
 }
@@ -152,7 +172,7 @@ static int char_width(char c) {
     uint8_t* w = &widths[(unsigned char)c & 127];
     if (!*w) {
         char text[2] = {c, '\0'};
-        *w = (uint8_t)(easyui.textwidth(text, TS) + 1);
+        *w = (uint8_t)(text_w(text) + 1);
     }
     return *w;
 }
@@ -177,8 +197,9 @@ static void out(const char* text) {
         /* The sum is a little too big: measure the line only once it could
          * be full. */
         if (n + 1 >= LINE_MAX ||
-            (width > limit && easyui.textwidth(line->text, TS) > limit)) {
+            (width > limit && text_w(line->text) > limit)) {
             line->text[n - 1] = '\0';
+            line->wrapped = 1;
             line = new_line();
             line->text[0] = c;
             line->text[1] = '\0';
@@ -362,6 +383,8 @@ static void cmd_help(int argc, char** argv);
 static void cmd_clear(int argc, char** argv) {
     (void)argc; (void)argv;
     line_first = line_count = 0;
+    sel_from = sel_to = (spot_t){0, 0};
+    selecting = 0;
     scroll_back = 0;
     at_line_start = 1;
 }
@@ -872,6 +895,7 @@ static void report_end(const char* name, const mos_wait_result_t* r) {
  * prompt back. */
 static void fg_poll(int timer) {
     (void)timer;
+    easyui.unchanged();              /* printing asks for a redraw itself */
     static char data[4096];
     long got = 0;
     if (!fg_pid) return;
@@ -907,6 +931,7 @@ static void fg_stop(void) {
 
 static void background_poll(int timer) {
     (void)timer;
+    easyui.unchanged();              /* printing asks for a redraw itself */
     int left = 0;
     for (int i = 0; i < MAX_BACKGROUND; i++) {
         if (!background[i].pid) continue;
@@ -1532,6 +1557,80 @@ static void set_input(const char* text) {
     input_len = input_caret = (int)strlen(input);
 }
 
+/* ----------------------------------------------- selecting, copy and paste */
+
+static int has_selection(void) {
+    return sel_from.line != sel_to.line || sel_from.at != sel_to.at;
+}
+static void selection(spot_t* a, spot_t* b) {
+    int turned = sel_to.line < sel_from.line || (sel_to.line == sel_from.line && sel_to.at < sel_from.at);
+    *a = turned ? sel_to : sel_from;
+    *b = turned ? sel_from : sel_to;
+}
+
+/* The printed character at a window position. */
+static spot_t spot_at(int x, int y) {
+    int rows = (easyui.getheight(canvas) - 2 * PAD) / LH;
+    int first = line_count + 1 - rows - scroll_back;
+    if (first < 0) first = 0;
+    int row = y < PAD ? -1 : (y - PAD) / LH;
+    int i = first + row;
+    if (i < 0) return (spot_t){line_dropped, 0};
+    if (i >= line_count) return (spot_t){line_dropped + line_count, 0};
+    char part[LINE_MAX];
+    int n = 0, before = 0;
+    const char* text = line_at(i)->text;
+    for (; text[n]; n++) {
+        memcpy(part, text, (size_t)n + 1);
+        part[n + 1] = '\0';
+        int w = text_w(part);
+        if (x - PAD < (before + w) / 2) break;
+        before = w;
+    }
+    return (spot_t){line_dropped + i, n};
+}
+
+static void copy_selection(void) {
+    spot_t a, b;
+    selection(&a, &b);
+    if (a.line < line_dropped) a = (spot_t){line_dropped, 0};
+    size_t cap = b.line >= a.line ? (size_t)(b.line - a.line + 1) * (LINE_MAX + 1) : 1, n = 0;
+    char* text = (char*)malloc(cap);
+    if (!text) return;
+    for (int l = a.line; l <= b.line && l - line_dropped < line_count; l++) {
+        const line_t* line = line_at(l - line_dropped);
+        size_t from = l == a.line ? (size_t)a.at : 0, to = strlen(line->text);
+        if (l == b.line && (size_t)b.at < to) to = (size_t)b.at;
+        if (to > from) { memcpy(text + n, line->text + from, to - from); n += to - from; }
+        if (l != b.line && !line->wrapped) text[n++] = '\n';
+    }
+    if (n) mos_clipboard_set_n(text, n);
+    free(text);
+}
+
+/* Only one line is pasted, and Enter is left to the user: copied text never
+ * starts a command by itself. */
+static void paste(void) {
+    size_t n;
+    char* text = mos_clipboard_get(&n);
+    if (!text) return;
+    size_t i = 0;
+    while (i < n && (text[i] == '\n' || text[i] == '\r' || text[i] == ' ')) i++;
+    int limit = password_mode ? 63 : INPUT_MAX - 1;
+    for (; i < n && text[i] != '\n' && text[i] != '\r' && input_len < limit; i++) {
+        char c = text[i] == '\t' ? ' ' : text[i];
+        if (c < 32 || c >= 127) continue;
+        memmove(input + input_caret + 1, input + input_caret, (size_t)(input_len - input_caret + 1));
+        input[input_caret++] = c;
+        input_len++;
+    }
+    while (i < n && (text[i] == '\n' || text[i] == '\r')) i++;
+    if (i < n) outc(input_len >= limit ? "(the text was too long to paste whole)\n"
+                                       : "(only the first line was pasted)\n", color_dim);
+    free(text);
+    scroll_back = 0;
+}
+
 static void on_key(int v) {
     int key = v & 0xFF, mods = (v >> 8) & 15;
     /* HID modifier byte for the kernel's layout: Shift, and AltGr (bit 3)
@@ -1539,6 +1638,13 @@ static void on_key(int v) {
     int usb_mods = ((mods & 1) ? 2 : 0) | ((mods & 8) ? 0x40 : 0);
     int shift = mods & 1, ctrl = (mods >> 1) & 1;
     caret_on = 1;
+    /* Ctrl+C copies while text is marked, and stops programs otherwise. */
+    if (ctrl && key == K_C && (shift || has_selection())) {
+        if (has_selection()) copy_selection();
+        sel_to = sel_from;
+        easyui.redraw();
+        return;
+    }
     if (root_running) {
         /* The command keeps running in the kernel; we just stop waiting. */
         if (ctrl && key == K_C) {
@@ -1573,6 +1679,7 @@ static void on_key(int v) {
     if (fg_pid) return;              /* the prompt is back when it ends */
     if (ctrl) {
         if (key == K_L) cmd_clear(0, NULL);
+        else if (key == K_V && password_mode != 2) paste();
         else if (key == K_C) {
             outc("^C\n", color_dim);
             set_input("");
@@ -1718,7 +1825,12 @@ static void on_press(int v) {
         return;
     }
     sbar_t sb;
-    if (!sbar_get(&sb) || mx < sb.x - 3 || my < sb.y || my >= sb.y + sb.h) return;
+    if (!sbar_get(&sb) || mx < sb.x - 3 || my < sb.y || my >= sb.y + sb.h) {
+        sel_from = sel_to = spot_at(mx, my);
+        selecting = 1;
+        easyui.redraw();
+        return;
+    }
     if (my >= sb.thumb_y && my < sb.thumb_y + sb.thumb_h) {
         sb_grab = my - sb.thumb_y;
     } else {
@@ -1729,13 +1841,17 @@ static void on_press(int v) {
     sbar_drag_to(my);
 }
 
-static void on_frame(int v) {
-    (void)v;
-    if (!sb_dragging) return;
+static void on_mouse(int held) {
     int mx, my, buttons;
+    if (!sb_dragging && !selecting) return;
     easyui.mouse(&mx, &my, &buttons);
-    if (!(buttons & 1)) { sb_dragging = 0; easyui.redraw(); return; }
-    if (my >= 0) sbar_drag_to(my);
+    if (!(held & 1)) { sb_dragging = selecting = 0; easyui.redraw(); return; }
+    if (sb_dragging) { sbar_drag_to(my); return; }
+    /* dragging past the edge scrolls */
+    if (my < 0) scroll_back++;
+    else if (my >= easyui.height() && scroll_back) scroll_back--;
+    sel_to = spot_at(mx, my);
+    easyui.redraw();
 }
 
 static void on_wheel(int v) {
@@ -1769,7 +1885,7 @@ static void on_draw(int v) {
         str_append(prompt, sizeof prompt, " is running - Ctrl+C ends it)");
     }
     int busy = root_running || fg_pid != 0;
-    int prompt_w = easyui.textwidth(prompt, TS);
+    int prompt_w = text_w(prompt);
     int rows = (ch - 2 * PAD) / LH;
     int max_scroll = line_count + 1 - rows;
     if (max_scroll < 0) max_scroll = 0;
@@ -1777,19 +1893,33 @@ static void on_draw(int v) {
     int first = line_count + 1 - rows - scroll_back;
     if (first < 0) first = 0;
     int y = cy + PAD;
+    spot_t a, b;
+    int marked = has_selection();
+    selection(&a, &b);
     for (int i = first; i < line_count && y + LH <= cy + ch; i++, y += LH) {
         line_t* line = line_at(i);
-        easyui.drawtext(cx + PAD, y, line->text, line->color, TS);
+        int at = line_dropped + i;
+        if (marked && at >= a.line && at <= b.line) {
+            char part[LINE_MAX];
+            int from = at == a.line ? a.at : 0, to = at == b.line ? b.at : (int)strlen(line->text);
+            strlcpy_safe(part, line->text, sizeof part);
+            part[to] = '\0';
+            int right = text_w(part) + (at != b.line && !line->wrapped ? 6 : 0);
+            part[from] = '\0';
+            int left = from ? text_w(part) : 0;
+            easyui.fillrect(cx + PAD + left, y, right - left, LH, (easyui.accent() & 0x00FFFFFFu) | 0x70000000u);
+        }
+        text_at(cx + PAD, y, line->text, line->color);
     }
     if (scroll_back == 0 && y + LH <= cy + ch) {
-        easyui.drawtext(cx + PAD, y, prompt,
-                        busy ? color_dim : color_prompt, TS);
+        text_at(cx + PAD, y, prompt,
+                        busy ? color_dim : color_prompt);
         /* Show the end of a line too long for the window; nothing of a
          * password. */
         const char* shown = password_mode == 1 || busy ? "" : input;
         int room = cw - 2 * PAD - prompt_w - 6;
-        while (*shown && easyui.textwidth(shown, TS) > room) shown++;
-        easyui.drawtext(cx + PAD + prompt_w, y, shown, color_text, TS);
+        while (*shown && text_w(shown) > room) shown++;
+        text_at(cx + PAD + prompt_w, y, shown, color_text);
         if (caret_on && !fg_pid) {
             char before[INPUT_MAX];
             int k = password_mode == 1 || busy ? 0
@@ -1797,7 +1927,7 @@ static void on_draw(int v) {
             if (k < 0) k = 0;
             memcpy(before, shown, (size_t)k);
             before[k] = '\0';
-            easyui.fillrect(cx + PAD + prompt_w + easyui.textwidth(before, TS),
+            easyui.fillrect(cx + PAD + prompt_w + text_w(before),
                             y + 1, 2, LH - 3, color_prompt);
         }
     }
@@ -1815,7 +1945,12 @@ static void on_draw(int v) {
     }
 }
 
-static void on_blink(int timer) { (void)timer; caret_on = !caret_on; easyui.redraw(); }
+static void on_blink(int timer) {
+    (void)timer;
+    if (easyui.active()) caret_on = !caret_on;
+    else if (caret_on) caret_on = 0;
+    else easyui.unchanged();
+}
 static void on_resize(int w) {
     (void)w;
     easyui.setposition(canvas, 0, 0);
@@ -1833,15 +1968,18 @@ static void on_close(int v) {
 int main(int argc, char** argv) {
     lines = (line_t*)malloc(sizeof(line_t) * MAX_LINES);
     if (!lines) { mos_puts("terminal: out of memory\n"); return 1; }
+    easyui.setdarkmode(1);
     if (!easyui.init("Terminal", 720, 440)) {
         mos_puts("terminal: start MOSdesk first\n");
         return 1;
     }
+    font_id = easyui.addfont("0:/programs/mosdesk/fonts/JetBrainsMono-Regular.ttf");
+    easyui.keeptab(1);               /* completes names */
     canvas = easyui.createcanvas(0, 0, 720, 440);
     easyui.recallfunc(canvas, ONDRAW, on_draw);
     easyui.recallfunc(canvas, ONWHEEL, on_wheel);
     easyui.recallfunc(canvas, ONPRESS, on_press);
-    easyui.recallfunc(EASYUI_WINDOW, ONFRAME, on_frame);
+    easyui.recallfunc(canvas, ONMOUSE, on_mouse);
     easyui.recallfunc(EASYUI_WINDOW, ONKEY, on_key);
     easyui.recallfunc(EASYUI_WINDOW, ONRESIZE, on_resize);
     easyui.recallfunc(EASYUI_WINDOW, ONCLOSE, on_close);

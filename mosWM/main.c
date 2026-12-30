@@ -6,6 +6,7 @@
 #include "display.h"
 #include "string.h"
 #include "window.h"
+#include "clipboard.h"
 #include "file_icons.h"
 #include "wm_text.h"
 #include "wm_panel_icons.h"
@@ -1486,6 +1487,9 @@ static bool app_label(char* output, size_t capacity, const char* run_name) {
     output[name_length] = '\0';
     if (label != run_name && output[0] >= 'a' && output[0] <= 'z')
         output[0] = (char)(output[0] - 'a' + 'A');
+    /* The one short name nobody would search for. */
+    if (label != run_name && !strcmp(output, "Calc") && capacity > 10u)
+        strcpy(output, "Calculator");
     return true;
 }
 
@@ -7857,11 +7861,13 @@ static void run_menu_action(menu_action_t action) {
             break;
         case MENU_ACTION_COPY:
             strcpy(clipboard_path, menu_path);
+            mos_clipboard_set(menu_path);
             browser_clipboard_cut = false;
             browser_note("Copied", false);
             break;
         case MENU_ACTION_CUT:
             strcpy(clipboard_path, menu_path);
+            mos_clipboard_set(menu_path);
             browser_clipboard_cut = true;
             browser_note("Cut - paste it where it should go", false);
             break;
@@ -7956,6 +7962,7 @@ static void browser_key(uint8_t key, uint8_t mods) {
                     return;
                 }
                 strcpy(clipboard_path, path);
+                mos_clipboard_set(path);     /* its path, for other programs */
                 browser_clipboard_cut = key == 27u;
                 browser_note(key == 27u ? "Cut - paste it where it should go"
                                         : "Copied", false);

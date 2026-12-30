@@ -15,10 +15,9 @@
  * Keys: Up/Down select, Delete ends the selected program, Tab switches
  * page, Ctrl+K shows or hides kernel tasks, F5 refreshes now.
  */
-#include "window.h"
+#include "easyui.h"
 #include "stdlib.h"
 #include "string.h"
-#include "font.h"
 #include "user_sysinfo.h"
 
 /* The SDK's string.h has no strcat family. */
@@ -89,16 +88,17 @@ typedef struct {
 #define ROW_H     26
 #define FOOT_H    48
 
-/* Colours, as the other MOSdesk apps. */
-#define C_BG       0xFF141C22u
-#define C_PANEL    0xFF1B262Eu
-#define C_ROW_ALT  0xFF18222Au
-#define C_SEL      0xFF24425Au
-#define C_HOVER    0xFF1F2E38u
-#define C_LINE     0xFF2A3A44u
-#define C_TEXT     0xFFE6EEF3u
-#define C_DIM      0xFF8FA3AFu
-#define C_ACCENT   0xFF4FA3E0u
+/* Colours: easyui's dark theme and the accent colour. */
+static uint32_t blend(uint32_t a, uint32_t b, int t);
+#define C_BG       (easyui.theme()->background | 0xFF000000u)
+#define C_PANEL    (easyui.theme()->surface | 0xFF000000u)
+#define C_ROW_ALT  blend(C_BG, 0xFFFFFFFFu, 5)
+#define C_SEL      blend(C_BG, C_ACCENT, 90)
+#define C_HOVER    blend(C_BG, 0xFFFFFFFFu, 18)
+#define C_LINE     (easyui.theme()->border | 0xFF000000u)
+#define C_TEXT     (easyui.theme()->text)
+#define C_DIM      (easyui.theme()->muted)
+#define C_ACCENT   (easyui.theme()->accent)
 #define C_ACCENT2  0xFF9B7BE8u
 #define C_DANGER   0xFFE0566Au
 #define C_OK       0xFF5CC48Au
@@ -146,7 +146,7 @@ static void pretty_name(const syscall_task_info_t* t, char* out, size_t cap) {
     }
 }
 
-static uint32_t window_id, *pixels, width = 720, height = 520;
+static uint32_t *pixels, width = 720, height = 520;
 static task_t tasks[MAX_TASKS], shown[MAX_TASKS];
 static int task_count, shown_count;
 static int page;                    // 0 processes, 1 performance
@@ -208,22 +208,12 @@ static uint32_t blend(uint32_t a, uint32_t b, int t) {     // t of 256 toward b
     return 0xFF000000u | (r << 16) | (g << 8) | bl;
 }
 
-static void round_rect(int x, int y, int w, int h, int r, uint32_t c) {
-    for (int j = 0; j < h; j++) {
-        int inset = 0;
-        int dy = j < r ? r - j : (j >= h - r ? j - (h - r - 1) : 0);
-        if (dy) {
-            int dx = 0;
-            while (dx * dx + dy * dy <= r * r) dx++;
-            inset = r - dx + 1;
-            if (inset < 0) inset = 0;
-        }
-        fill(x + inset, y + j, w - 2 * inset, 1, c);
-    }
-}
+static void round_rect(int x, int y, int w, int h, int r, uint32_t c) { easyui.fillroundrect(x, y, w, h, r, c); }
 
-static void text(int x, int y, const char* s, uint32_t c) { draw_text(pixels, width, height, x, y, s, c, 1); }
-static void text_big(int x, int y, const char* s, uint32_t c) { draw_text(pixels, width, height, x, y, s, c, 2); }
+#define text_width(s, size)  easyui.textwidth(s, size)
+#define text_height(size)    15
+static void text(int x, int y, const char* s, uint32_t c) { easyui.drawtext(x, y, s, c, 1); }
+static void text_big(int x, int y, const char* s, uint32_t c) { easyui.drawtextfont(x, y, s, c, EASYUI_FONT_MEDIUM, 20); }
 
 /* Text cut to fit `max` pixels, with "..." when it does not. */
 static void text_fit(int x, int y, const char* s, int max, uint32_t c) {
@@ -513,10 +503,14 @@ static void draw_processes(void) {
     for (int c = 0; c < COLS; c++) {
         char head[24];
         strcpy(head, col_title[c]);
-        if (c == sort_col) strcat(head, sort_desc ? "  v" : "  ^");
         int tx = c == COL_NAME ? col_x[c] + 4 : col_x[c + 1] - 8 - text_width(head, 1);
         if (c == COL_STATE) tx = col_x[c] + 8;
         text(tx, y0 + 7, head, c == sort_col ? C_TEXT : C_DIM);
+        if (c == sort_col) {                /* the sort arrow, left of a number and right of a name */
+            int ax = c == COL_NAME || c == COL_STATE ? tx + text_width(head, 1) + 10 : tx - 12, ay = y0 + 14, d = sort_desc ? 2 : -2;
+            easyui.drawline(ax - 4, ay - d, ax, ay + d, C_ACCENT);
+            easyui.drawline(ax, ay + d, ax + 4, ay - d, C_ACCENT);
+        }
     }
     fill(0, y0 + HEAD_H - 1, (int)width, 1, C_LINE);
 
@@ -1003,7 +997,6 @@ static void draw(void) {
     if (page == 0) draw_processes();
     else draw_performance();
     if (menu_open) draw_graph_menu();
-    mos_window_present(window_id, pixels, width * 4, 0, 0, width, height);
 }
 
 /* ------------------------------------------------------------ input */
@@ -1085,82 +1078,69 @@ static void right_click(int x, int y) {
     }
 }
 
-int main(void) {
-    own_pid = (uint64_t)mos_syscall(SYS_GETPID, 0, 0, 0);
-    window_id = mos_window_create(0, 180, 80, width, height, "Tasks");
-    if (!window_id) return 1;
-    pixels = malloc((size_t)width * height * 4);
-    if (!pixels) return 1;
+static void on_draw(int unused) {
+    (void)unused;
+    pixels = easyui.pixels();
+    width = (uint32_t)easyui.width();
+    height = (uint32_t)easyui.height();
+    draw();
+}
+
+static void on_second(int timer) {
+    (void)timer;
     uint64_t now = mos_sysinfo_uptime_ms();
     refresh(now);
-    uint64_t next_refresh = now + 1000;
-    int dirty = 1;
-    for (;;) {
-        syscall_window_event_t ev;
-        now = mos_sysinfo_uptime_ms();
-        while (mos_window_next_event(window_id, &ev) == SYS_SUCCESS) {
-            dirty = 1;
-            switch (ev.type) {
-                case SYSCALL_WINDOW_EVENT_CLOSE_REQUEST:
-                    mos_window_close(window_id);
-                    return 0;
-                case SYSCALL_WINDOW_EVENT_RESIZED: {
-                    if (ev.width < 200 || ev.height < 160) break;
-                    uint32_t* p = realloc(pixels, (size_t)ev.width * ev.height * 4);
-                    if (!p) return 1;
-                    pixels = p;
-                    width = (uint32_t)ev.width;
-                    height = (uint32_t)ev.height;
-                    break;
-                }
-                case SYSCALL_WINDOW_EVENT_MOUSE: {
-                    mouse_x = ev.x;
-                    mouse_y = ev.y;
-                    uint32_t pressed = ev.buttons & ~buttons_down;
-                    buttons_down = ev.buttons;
-                    if (pressed & SYSCALL_MOUSE_BTN_LEFT) click(ev.x, ev.y, now);
-                    if (pressed & SYSCALL_MOUSE_BTN_RIGHT) right_click(ev.x, ev.y);
-                    break;
-                }
-                case SYSCALL_WINDOW_EVENT_FOCUS_LOST:
-                    mouse_x = mouse_y = -1;
-                    buttons_down = 0;
-                    break;
-                case SYSCALL_WINDOW_EVENT_MOUSE_WHEEL:
-                    scroll -= ev.wheel * 3;
-                    clamp_scroll();
-                    break;
-                case SYSCALL_WINDOW_EVENT_KEY: {
-                    if (!ev.buttons) break;                 // key up
-                    uint32_t key = ev.key;
-                    int ctrl = (ev.mods & SYSCALL_INPUT_MOD_CTRL) != 0;
-                    if (key == 43) { page = !page; confirm = 0; }                       // Tab
-                    else if (key == 62) refresh(now);                                   // F5
-                    else if (ctrl && key == 14) { show_kernel = !show_kernel; rebuild_view(); }   // Ctrl+K
-                    else if (page == 1 && key == 82) perf_view = perf_view > 0 ? perf_view - 1 : 0;   // Up
-                    else if (page == 1 && key == 81) perf_view = perf_view < 2 ? perf_view + 1 : 2;   // Down
-                    else if (page == 0 && key == 82) move_selection(-1);                // Up
-                    else if (page == 0 && key == 81) move_selection(1);                 // Down
-                    else if (page == 0 && key == 75) move_selection(-list_rows());      // Page Up
-                    else if (page == 0 && key == 78) move_selection(list_rows());       // Page Down
-                    else if (page == 0 && key == 76) {                                  // Delete
-                        if (confirm) end_selected(now); else ask_end(now);
-                    }
-                    else if (confirm && key == 40) end_selected(now);                   // Enter
-                    else if (key == 41) { confirm = 0; menu_open = 0; }                 // Escape
-                    break;
-                }
-                default:
-                    break;
-            }
-        }
-        if (now >= next_refresh) {
-            refresh(now);
-            next_refresh = now + 1000;
-            dirty = 1;
-        }
-        if (message[0] && now >= message_until) { message[0] = 0; dirty = 1; }
-        if (dirty) { draw(); dirty = 0; }
-        mos_sleep(30);
+    if (message[0] && now >= message_until) message[0] = 0;
+    easyui.redraw();
+}
+
+static void on_mouse(int held) {
+    int x, y, b;
+    easyui.mouse(&x, &y, &b);
+    mouse_x = x;
+    mouse_y = y;
+    uint32_t pressed = (uint32_t)held & ~buttons_down;
+    buttons_down = (uint32_t)held;
+    if (pressed & SYSCALL_MOUSE_BTN_LEFT) click(x, y, mos_sysinfo_uptime_ms());
+    if (pressed & SYSCALL_MOUSE_BTN_RIGHT) right_click(x, y);
+    easyui.redraw();
+}
+static void on_leave(int unused) { (void)unused; mouse_x = mouse_y = -1; buttons_down = 0; }
+static void on_wheel(int up) { scroll -= up > 0 ? 3 : -3; clamp_scroll(); }
+
+static void on_key(int value) {
+    const int key = value & 0xFF, ctrl = (value >> 9) & 1;
+    uint64_t now = mos_sysinfo_uptime_ms();
+    if (key == EASYUI_KEY_TAB) { page = !page; confirm = 0; }
+    else if (key == 62) refresh(now);                                   // F5
+    else if (ctrl && key == 14) { show_kernel = !show_kernel; rebuild_view(); }   // Ctrl+K
+    else if (page == 1 && key == EASYUI_KEY_UP) perf_view = perf_view > 0 ? perf_view - 1 : 0;
+    else if (page == 1 && key == EASYUI_KEY_DOWN) perf_view = perf_view < 2 ? perf_view + 1 : 2;
+    else if (page == 0 && key == EASYUI_KEY_UP) move_selection(-1);
+    else if (page == 0 && key == EASYUI_KEY_DOWN) move_selection(1);
+    else if (page == 0 && key == 75) move_selection(-list_rows());      // Page Up
+    else if (page == 0 && key == 78) move_selection(list_rows());       // Page Down
+    else if (page == 0 && key == 76) {                                  // Delete
+        if (confirm) end_selected(now); else ask_end(now);
     }
+    else if (confirm && key == EASYUI_KEY_ENTER) end_selected(now);
+    else if (key == 41) { confirm = 0; menu_open = 0; }                 // Escape
+    easyui.redraw();
+}
+
+int main(void) {
+    own_pid = (uint64_t)mos_syscall(SYS_GETPID, 0, 0, 0);
+    easyui.setdarkmode(1);
+    if (!easyui.init("Tasks", (int)width, (int)height)) return 1;
+    refresh(mos_sysinfo_uptime_ms());
+    easyui.keeptab(1);
+    int canvas = easyui.createcanvas(0, 0, (int)width, (int)height);
+    easyui.setanchor(canvas, EASYUI_ANCHOR_LEFT | EASYUI_ANCHOR_RIGHT | EASYUI_ANCHOR_TOP | EASYUI_ANCHOR_BOTTOM);
+    easyui.recallfunc(canvas, ONDRAW, on_draw);
+    easyui.recallfunc(canvas, ONMOUSE, on_mouse);
+    easyui.recallfunc(canvas, ONLEAVE, on_leave);
+    easyui.recallfunc(canvas, ONWHEEL, on_wheel);
+    easyui.recallfunc(EASYUI_WINDOW, ONKEY, on_key);
+    easyui.settimer(1000, on_second);
+    return easyui.run();
 }

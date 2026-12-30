@@ -13,8 +13,8 @@
 #include "input.h"
 #include "../mosWM/file_icons.h"
 
-#define SETTINGS_WIDTH 580u
-#define SETTINGS_HEIGHT 340u
+#define SETTINGS_WIDTH 760u
+#define SETTINGS_HEIGHT 540u
 #define NAV_WIDTH 148u
 #define NAV_TOP 52
 #define NAV_PITCH 44
@@ -717,7 +717,7 @@ static void draw_appearance_page(void) {
                   ? "Apps show frosted glass behind their content"
                   : preferences.window_background == MOSDESK_WINDOW_BG_SOLID
                       ? "Plain colour, also in Liquid Glass"
-                      : "Glass in Liquid Glass, solid otherwise",
+                      : "Glass in Liquid Glass only",
               0xFF667680u, false);
     draw_text(left, accent_y() - 33 - scroll, "Desktop accent",
               0xFF34434Cu, true);
@@ -1248,7 +1248,6 @@ static int32_t time_page_height(void) { return TIME_STATUS_Y + 40; }
 /* Bumped whenever the page changes in a way the settings do not show
  * (typing in the address field). */
 static uint32_t time_ui_generation;
-static uint32_t time_status_frames;
 static bool poll_dragging;
 
 /* The server address while it is being edited. */
@@ -1747,6 +1746,10 @@ static void handle_wheel(const syscall_window_event_t* event) {
         save_preferences(&previous);
         return;
     }
+    if (category == PAGE_DISPLAY && display_open) {
+        display_list_wheel(event->wheel);
+        return;
+    }
     if (event->x < (int32_t)NAV_WIDTH) {
         nav_scroll += step;
         if (nav_scroll < 0) nav_scroll = 0;
@@ -1764,6 +1767,11 @@ static void handle_mouse(const syscall_window_event_t* event) {
     bool left_down = (event->buttons & SYSCALL_MOUSE_BTN_LEFT) != 0;
     bool pressed = left_down && !left_was_down;
     left_was_down = left_down;
+    if (category == PAGE_DISPLAY &&
+        display_list_mouse(event->x, event->y, pressed)) {
+        nav_hover = UINT32_MAX;
+        return;
+    }
     nav_hover = nav_row_at(event->x, event->y);
     if (!left_down) {
         scroll_dragging = false;
@@ -1881,12 +1889,14 @@ static bool mouse_changed_window(const syscall_window_event_t* event) {
     uint64_t press_before = press_ms;
     int32_t animations_before = animations_scroll;
     int32_t display_before = display_scroll;
+    uint32_t display_ui_before = display_ui_generation;
     uint64_t preview_before = preview_open_at;
     handle_mouse(event);
     return hover_before != nav_hover || page_before != category ||
            press_before != press_ms || animations_before != animations_scroll ||
            preview_before != preview_open_at ||
            display_before != display_scroll ||
+           display_ui_before != display_ui_generation ||
            scroll_before != appearance_scroll ||
            time_scroll_before != time_scroll ||
            time_ui_before != time_ui_generation ||
@@ -1899,6 +1909,10 @@ static bool mouse_changed_window(const syscall_window_event_t* event) {
 static void handle_key(const syscall_window_event_t* event) {
     if (category == PAGE_TIME) {
         time_page_key(event);
+        return;
+    }
+    if (category == PAGE_DISPLAY) {
+        display_page_key(event);
         return;
     }
     if (category != 3u || !password_editing || !event->buttons) return;
@@ -1983,26 +1997,14 @@ int main(int argc, char** argv) {
     display_refresh();
 
     window_id = mos_window_create(0, 72, 56, SETTINGS_WIDTH, SETTINGS_HEIGHT,
-                                  "MOSdesk Settings");
+                                  "Settings");
     if (!window_id || !resize_surface(SETTINGS_WIDTH, SETTINGS_HEIGHT)) {
         if (window_id) mos_window_close(window_id);
         return 1;
     }
     mos_window_set_resizable(window_id, true);
-    syscall_window_style_t style = {
-        .title_bar = 0xFF263945u,
-        .title_text = 0xFFF4F7F8u,
-        .close_button = 0xFF263945u,
-        .minimize_button = 0xFF263945u,
-        .maximize_button = 0xFF263945u,
-        .close_icon = 0xFFF4F7F8u,
-        .minimize_icon = 0xFFF4F7F8u,
-        .maximize_icon = 0xFFF4F7F8u,
-        .border = 0xFF536773u,
-        .content_background = 0xFFF3F5F6u
-    };
-    mos_window_set_style(window_id, style);
 
+    uint64_t next_look = 0;
     for (;;) {
         syscall_window_event_t event = {0};
         while (mos_window_next_event(window_id, &event) == SYS_SUCCESS) {
@@ -2034,13 +2036,12 @@ int main(int argc, char** argv) {
         }
         /* The clock and the internet time status change while the Time
          * page is open. */
-        if (category == PAGE_TIME && ++time_status_frames >= 60u) {
-            time_status_frames = 0;
-            needs_redraw = true;
-        }
-        if (category == PAGE_DISPLAY && ++display_poll_frames >= 20u) {
-            display_poll_frames = 0;
-            if (display_refresh()) needs_redraw = true;
+        uint64_t now = ui_uptime();
+        if (now >= next_look) {
+            next_look = now + (category == PAGE_DISPLAY ? 400u : 1000u);
+            if (category == PAGE_TIME) needs_redraw = true;
+            if (category == PAGE_DISPLAY && display_refresh())
+                needs_redraw = true;
         }
         /* Drawing and presenting only when something changed keeps the
          * compositor from recompositing this window every frame. */
@@ -2054,7 +2055,13 @@ int main(int argc, char** argv) {
             mos_window_present(window_id, surface.pixels,
                 surface.width * sizeof(uint32_t), 0, 0,
                 surface.width, surface.height);
+            mos_sleep(16);
+            continue;
         }
-        mos_sleep(16);
+        /* Nothing moves: sleep until something happens in one of the
+         * windows, or until the page shown has to look again. */
+        mos_window_wait_event(0, preview_id || preview_open_at ? 50u
+            : category == PAGE_DISPLAY ? 400u
+            : category == PAGE_TIME ? 1000u : 60000u);
     }
 }

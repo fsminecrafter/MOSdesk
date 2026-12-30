@@ -75,6 +75,7 @@ static int usb_ascii(int key, int shift) {
     return 0;
 }
 
+long host_syscall(long n, long a, long b, long c);
 static long window_call(syscall_window_request_t* r) {
     switch (r->op) {
     case SYS_WINDOW_CREATE:
@@ -97,8 +98,23 @@ static long window_call(syscall_window_request_t* r) {
             fw = r->event->width; fh = r->event->height; free(pix); pix = calloc((size_t)fw * (size_t)fh, 4);
         }
         return 0;
+    case SYS_WINDOW_WAIT_EVENT:
+        /* one frame passes, so that the script goes on */
+        return qh == qt ? host_syscall(SYS_SLEEP, 16, 0, 0) : 0;
     default: return 0;
     }
+}
+
+/* The clipboard, as in the kernel. */
+static long clipboard_call(long op, const void* text, size_t n) {
+    static char* kept; static size_t kept_n; static long changes;
+    if (op == SYS_CLIPBOARD_CHANGES) return changes;
+    if (op == SYS_CLIPBOARD_SET) {
+        kept = realloc(kept, n + 1); memcpy(kept, text, n); kept_n = n; changes++;
+        return 0;
+    }
+    if (text) memcpy((void*)text, kept, n < kept_n ? n : kept_n);
+    return (long)kept_n;
 }
 
 void host_log(const char* s) { fputs(s, stderr); fflush(stderr); }
@@ -165,6 +181,7 @@ long host_syscall(long n, long a, long b, long c) {
         closedir(d);
         return cnt;
     }
+    case SYS_CLIPBOARD: return clipboard_call(a, (const void*)b, (size_t)c);
     case SYS_WINDOW: return window_call((syscall_window_request_t*)a);
     default: return -1;
     }
