@@ -13,7 +13,9 @@
  * other word is looked up as a program and started as a user process.
  *
  * A program runs in the foreground: what it prints appears here while it
- * runs, and the prompt comes back when it has ended. Ctrl+C ends it. With
+ * runs, and the prompt comes back when it has ended. A line you type goes to
+ * the program when you press Enter; Ctrl+D ends its input, Ctrl+C ends the
+ * program. With
  * a trailing & (`calc &`) it is only started, as a process of its own, and
  * the prompt is back at once; what it prints is not shown.
  *
@@ -50,13 +52,14 @@
 #define INPUT_MAX   240
 #define PATH_MAX_   192
 #define HISTORY     32
-#define MAX_ARGS    16
+#define MAX_ARGS    64
+#define FOLDER_MAX  1024         /* the most entries a folder holds */
 #define LH          17
 #define PAD         8
 #define TS          1
 #define FILE_SHOW_MAX 65536
 
-enum { K_A = 4, K_C = 6, K_L = 15, K_V = 25, K_ENTER = 40, K_ESC = 41, K_BACKSPACE = 42,
+enum { K_A = 4, K_C = 6, K_D = 7, K_L = 15, K_V = 25, K_ENTER = 40, K_ESC = 41, K_BACKSPACE = 42,
        K_TAB = 43, K_HOME = 74, K_PGUP = 75, K_DELETE = 76, K_END = 77,
        K_PGDN = 78, K_RIGHT = 79, K_LEFT = 80, K_DOWN = 81, K_UP = 82,
        K_KPENTER = 88 };
@@ -141,6 +144,9 @@ static syscall_root_t root_request;
 static long fg_pid;
 static char fg_name[64];
 static int fg_stopping;              /* Ctrl+C was pressed */
+static char fg_typed[4096];          /* typed, and not taken by the program yet */
+static int fg_typed_len;
+static int fg_input_ended;           /* Ctrl+D was pressed */
 static int fg_timer;
 #define MAX_BACKGROUND 16
 static struct { long pid; char name[64]; } background[MAX_BACKGROUND];
@@ -420,8 +426,8 @@ static void cmd_ls(int argc, char** argv) {
         else error_line("ls", "no such file or folder");
         return;
     }
-    static syscall_dirent_t entries[128];
-    long count = list_dir(path, entries, 128);
+    static syscall_dirent_t entries[FOLDER_MAX];
+    long count = list_dir(path, entries, FOLDER_MAX);
     if (count < 0) { error_line("ls", "cannot read this folder"); return; }
     if (!count) { outc("(empty)\n", color_dim); return; }
     for (long i = 0; i < count; i++) {
@@ -828,14 +834,15 @@ static int find_program(const char* name, char* outp, size_t cap) {
         if (mos_exists(path) == 1) { strlcpy_safe(outp, path, cap); return 1; }
         return 0;
     }
-    const char* forms[5][3] = {
+    const char* forms[6][3] = {
         {"0:/programs/", name, ".run"},
         {"0:/programs/mos_", name, ".run"},
         {"0:/programs/", name, ""},
+        {"0:/gcc/bin/", name, ""},      /* gcc, g++, ld, ... */
         {NULL, name, ".run"},           /* the current folder */
         {NULL, name, ""},
     };
-    for (int i = 0; i < 5; i++) {
+    for (int i = 0; i < 6; i++) {
         if (forms[i][0]) strlcpy_safe(path, forms[i][0], sizeof path);
         else {
             strlcpy_safe(path, cwd, sizeof path);
@@ -891,6 +898,36 @@ static void report_end(const char* name, const mos_wait_result_t* r) {
     }
 }
 
+/* Hands over what was typed, as far as the program has room for it. */
+static void fg_feed(void) {
+    if (!fg_pid) return;
+    if (fg_typed_len) {
+        long n = mos_spawn_write(fg_pid, fg_typed, (size_t)fg_typed_len);
+        if (n == (long)SYS_ERR_AGAIN) return;
+        if (n <= 0) { fg_typed_len = 0; return; }        /* it has ended */
+        fg_typed_len -= (int)n;
+        memmove(fg_typed, fg_typed + n, (size_t)fg_typed_len);
+    }
+    if (!fg_typed_len && fg_input_ended == 1) {
+        mos_spawn_write_end(fg_pid);
+        fg_input_ended = 2;
+    }
+}
+
+/* Enter while a program runs: the line is for the program. */
+static void fg_enter(void) {
+    if (!fg_input_ended && fg_typed_len + input_len + 1 <= (int)sizeof fg_typed) {
+        memcpy(fg_typed + fg_typed_len, input, (size_t)input_len);
+        fg_typed_len += input_len;
+        fg_typed[fg_typed_len++] = '\n';
+        out(input);
+        out("\n");
+        fg_feed();
+    }
+    input[0] = '\0';
+    input_len = input_caret = 0;
+}
+
 /* Shows what the foreground program printed; when it has ended, brings the
  * prompt back. */
 static void fg_poll(int timer) {
@@ -899,6 +936,7 @@ static void fg_poll(int timer) {
     static char data[4096];
     long got = 0;
     if (!fg_pid) return;
+    fg_feed();
     /* At most 32 KB a turn, so a program that never stops printing leaves
      * time for Ctrl+C and drawing. */
     for (int round = 0; round < 8; round++) {
@@ -952,22 +990,28 @@ static void background_poll(int timer) {
 static void start_program(const char* path, int argc, char** argv, int in_background) {
     static char resolved[MAX_ARGS][PATH_MAX_];
     const char* args[MAX_ARGS + 2];
+    /* Programs from a compiler here know their folder and Unix paths; the
+     * words are theirs to read (gcc -o name file.c). */
+    size_t path_len = strlen(path);
+    int bundle = path_len > 4 && !strcmp(path + path_len - 4, ".run");
     args[0] = path;
     if (argc > MAX_ARGS) argc = MAX_ARGS;
     for (int i = 0; i < argc; i++) {
         /* Relative file arguments mean files in this folder. */
         args[i + 1] = argv[i];
-        if (argv[i][0] != '-' && resolve(argv[i], resolved[i], PATH_MAX_) &&
+        if (bundle && argv[i][0] != '-' && resolve(argv[i], resolved[i], PATH_MAX_) &&
             mos_exists(resolved[i]) == 1)
             args[i + 1] = resolved[i];
     }
     args[argc + 1] = NULL;
     mos_spawn_opts_t o = { path, args, NULL, cwd, NULL, NULL, 0 };
-    long pid = in_background ? mos_spawn_ex(&o) : mos_spawn_pipe(&o);
+    long pid = in_background ? mos_spawn_ex(&o)
+                             : mos_spawn_flags(&o, SYS_SPAWN_PIPE | SYS_SPAWN_STDIN);
     if (pid <= 0) { error_line(base_name(path), "could not start it"); return; }
     if (!in_background) {
         fg_pid = pid;
         fg_stopping = 0;
+        fg_typed_len = fg_input_ended = 0;
         strlcpy_safe(fg_name, base_name(path), sizeof fg_name);
         out_escape = out_rewind = 0;
         fg_timer = easyui.settimer(20, fg_poll);
@@ -1527,8 +1571,8 @@ static void complete(void) {
     }
     char folder[PATH_MAX_];
     if (!resolve(folder_arg, folder, sizeof folder)) return;
-    static syscall_dirent_t entries[128];
-    long count = list_dir(folder, entries, 128);
+    static syscall_dirent_t entries[FOLDER_MAX];
+    long count = list_dir(folder, entries, FOLDER_MAX);
     int matches = 0;
     char best[64] = "";
     int best_dir = 0;
@@ -1676,7 +1720,11 @@ static void on_key(int v) {
         easyui.redraw();
         return;
     }
-    if (fg_pid) return;              /* the prompt is back when it ends */
+    if (fg_pid && fg_stopping) return;
+    if (fg_pid && ctrl && key == K_D) {
+        if (!input_len && !fg_input_ended) { fg_input_ended = 1; outc("^D\n", color_dim); fg_feed(); }
+        return;
+    }
     if (ctrl) {
         if (key == K_L) cmd_clear(0, NULL);
         else if (key == K_V && password_mode != 2) paste();
@@ -1717,6 +1765,7 @@ static void on_key(int v) {
         case K_ENTER: case K_KPENTER: {
             char typed[INPUT_MAX];
             strlcpy_safe(typed, input, sizeof typed);
+            if (fg_pid) { fg_enter(); break; }
             set_input("");
             execute(typed);
             break;
@@ -1740,13 +1789,15 @@ static void on_key(int v) {
         case K_HOME: input_caret = 0; break;
         case K_END: input_caret = input_len; break;
         case K_UP:
+            if (fg_pid) break;
             if (history_pos > 0) set_input(history[--history_pos]);
             break;
         case K_DOWN:
+            if (fg_pid) break;
             if (history_pos < history_count - 1) set_input(history[++history_pos]);
             else { history_pos = history_count; set_input(""); }
             break;
-        case K_TAB: complete(); break;
+        case K_TAB: if (!fg_pid) complete(); break;
         case K_ESC: set_input(""); break;
         default: {
             char c = (char)mos_syscall(SYS_USB, SYS_USB_KEY_TO_ASCII, key,
@@ -1885,6 +1936,8 @@ static void on_draw(int v) {
         str_append(prompt, sizeof prompt, " is running - Ctrl+C ends it)");
     }
     int busy = root_running || fg_pid != 0;
+    int typing = fg_pid && !root_running && !fg_stopping && !fg_input_ended;
+    if (typing && input_len && at_line_start) prompt[0] = '\0';
     int prompt_w = text_w(prompt);
     int rows = (ch - 2 * PAD) / LH;
     int max_scroll = line_count + 1 - rows;
@@ -1916,13 +1969,18 @@ static void on_draw(int v) {
                         busy ? color_dim : color_prompt);
         /* Show the end of a line too long for the window; nothing of a
          * password. */
-        const char* shown = password_mode == 1 || busy ? "" : input;
+        const char* shown = password_mode == 1 || (busy && !typing) ? "" : input;
+        /* What is typed for a program stands behind what it printed last. */
+        if (typing && !at_line_start && line_count) {
+            prompt_w = text_w(line_at(line_count - 1)->text);
+            y -= LH;
+        }
         int room = cw - 2 * PAD - prompt_w - 6;
         while (*shown && text_w(shown) > room) shown++;
         text_at(cx + PAD + prompt_w, y, shown, color_text);
-        if (caret_on && !fg_pid) {
+        if (caret_on && (!busy || (typing && (input_len || !at_line_start)))) {
             char before[INPUT_MAX];
-            int k = password_mode == 1 || busy ? 0
+            int k = password_mode == 1 || (busy && !typing) ? 0
                   : input_caret - (int)(shown - input);
             if (k < 0) k = 0;
             memcpy(before, shown, (size_t)k);

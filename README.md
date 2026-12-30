@@ -27,6 +27,7 @@ https://github.com/user-attachments/assets/f69558d4-2eb4-4ade-a4f1-567f23482287
 - Open programs that nobody uses cost next to no processor time: they sleep until something happens
 - Settings > Display: resolution, in a drop-down list (at once in QEMU with 15 seconds to keep it, from the next start on a PC) and scale (100 % or 200 %; automatic from 1800 lines up)
 - The terminal shows what a program prints while it runs, and Ctrl+C cancels it. `&` at the end of a command (`clock &`) only starts it. Closing the terminal window ends the program running in it
+- What you type while a program runs in the Terminal goes to that program when you press Enter; Ctrl+D ends its input. `gcc`, `g++` and `msdk` work there: `msdk new myapp`, then `msdk --run myapp`
 - Message, warning, error and crash pop-ups (`mos_dialog`): programs show them with the SDK's `popup.h`, and `popup <message|warning|error|crash> "Title" text` does in the terminal
 - When a program crashes, a pop-up says what went wrong and offers to open it again
 - The terminal scrolls with the wheel, a draggable scrollbar, PgUp/PgDn and Shift+Up/Down, and keeps a scrolled-back view in place while output arrives
