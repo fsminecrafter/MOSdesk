@@ -18,6 +18,7 @@ typedef struct {
     char etag[128];
     char last_modified[64];
     char cache_control[128];
+    int cert_error;            /* the server could not prove who it is */
 } mx_http_info_t;
 
 /* GET `url` into `body`. Error pages (4xx/5xx) are returned as success with

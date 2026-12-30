@@ -36,7 +36,7 @@ typedef struct {
 enum {
     MX_PAGE_ERROR_NONE,
     MX_PAGE_ERROR_NETWORK,     /* could not connect / DNS / timeout */
-    MX_PAGE_ERROR_HTTPS_OFF,   /* https:// while unsafe HTTPS is disabled */
+    MX_PAGE_ERROR_CERTIFICATE, /* the HTTPS server could not prove who it is */
     MX_PAGE_ERROR_CONTENT,     /* response could not be rendered */
     MX_PAGE_ERROR_OFFLINE      /* no network adapter */
 };

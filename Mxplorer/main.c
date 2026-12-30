@@ -397,8 +397,7 @@ static void reset_address(void) {
 
 static void classify_error(browser_tab_t* tab, const char* error) {
     mx_copy(tab->error_detail, sizeof(tab->error_detail), error);
-    if (strstr(error, "Unsafe HTTPS is disabled")) tab->error = MX_PAGE_ERROR_HTTPS_OFF;
-    else if (strstr(error, "Network is unavailable")) tab->error = MX_PAGE_ERROR_OFFLINE;
+    if (strstr(error, "Network is unavailable")) tab->error = MX_PAGE_ERROR_OFFLINE;
     else if (strstr(error, "larger") || strstr(error, "HTML") || strstr(error, "memory"))
         tab->error = MX_PAGE_ERROR_CONTENT;
     else tab->error = MX_PAGE_ERROR_NETWORK;
@@ -686,6 +685,7 @@ static void finish_document(mx_fetch_result_t* r) {
     if (!r->ok) {
         mx_copy(entry->error, sizeof(entry->error), r->error);
         classify_error(tab, r->error);
+        if (r->info.cert_error) tab->error = MX_PAGE_ERROR_CERTIFICATE;
         mx_console_add(MX_LOG_ERROR, "Network", 0, r->error);
         set_status(r->error);
         loading = 0;

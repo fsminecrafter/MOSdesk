@@ -103,8 +103,8 @@ int main(int argc, char** argv) {
         s = base_state(&t, dark);
         strcpy(tabs[0].url, "https://example.com/");
         strcpy(tabs[0].title, "example.com");
-        tabs[0].error = MX_PAGE_ERROR_HTTPS_OFF;
-        strcpy(tabs[0].error_detail, "Unsafe HTTPS is disabled. Enable it in Settings to continue.");
+        tabs[0].error = MX_PAGE_ERROR_CERTIFICATE;
+        strcpy(tabs[0].error_detail, "The certificate belongs to a different host.");
         s.internal_page = 2;
         s.address_focused = 1;
         s.address_select_all = 0;
