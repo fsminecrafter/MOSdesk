@@ -23,6 +23,7 @@ https://github.com/user-attachments/assets/f69558d4-2eb4-4ade-a4f1-567f23482287
 - Alt+Tab (Shift reverses) switches between windows, the one used last first; Alt+F4 closes one; the Windows key opens the menu. Typing in the open menu searches all programs, also the command-line ones it does not list; arrows and Enter open one
 - The panel has room for every window: buttons shrink to icons, then the rest go behind a "+N" button. Programs that set no window icon get the one in their `.run` file
 - All built-in apps share one look: a toolbar, a start page that says what the app opens and lists files it finds, file dialogs, the theme's colours and smooth text
+- Code writes, builds and corrects a program in one window: **Ctrl+Shift+N** makes a project (window app, C or C++), **F5** builds and runs it, and what it prints appears in the panel below, where you also type its input. Compiler errors are underlined in the text with their message, and F8 goes to the next one. **Ctrl+Shift+F** searches all files, **F12** (or Ctrl+click) goes to a definition and Alt+Left back. The arrow next to Run has the other choices ([screenshot](docs/screenshots/code.png))
 - One clipboard for text: easyui text fields, Edit, Code, the Terminal and Mxplorer's address bar copy to and paste from it; copying something in Files also puts its path there. In the Terminal, drag over text to select it: Ctrl+C then copies (without a selection it still cancels), Ctrl+V pastes one line and never runs it
 - Open programs that nobody uses cost next to no processor time: they sleep until something happens
 - Settings > Display: resolution, in a drop-down list (at once in QEMU with 15 seconds to keep it, from the next start on a PC) and scale (100 % or 200 %; automatic from 1800 lines up)
@@ -84,7 +85,7 @@ installed into `0:/programs` with a `mos_` prefix:
 | --- | --- | --- |
 | `mosdesk/apps/calc.c` | `0:/programs/mos_calc.run` | Calculator (easyui): whole calculations like `1+3+5/4` with the usual order of operations; make the window bigger for scientific keys (trig, logs, powers, roots, factorials) |
 | `mosdesk/apps/clock.c` | `0:/programs/mos_clock.run` | Clock with the date, and a stopwatch |
-| `mosdesk/apps/code/` | `0:/programs/mos_code.run` | Code editor (easyui), a small VS Code: tabs, folder sidebar, syntax colours (C/C++, Python, shell, Lua, JavaScript/JSON, Markdown, Makefile), find/replace, auto-indent, undo; run as `mos_code.run [file-or-folder ...]`; uses the bundled JetBrains Mono font ([screenshot](docs/screenshots/code.png)) |
+| `mosdesk/apps/code/` | `0:/programs/mos_code.run` | Code editor (easyui), a small VS Code: tabs, folder sidebar, syntax colours (C/C++, Python, shell, Lua, JavaScript/JSON, Markdown, Makefile), find/replace, auto-indent, undo. F5 builds and runs C and C++ with the compiler in `0:/gcc`, the output is in a panel and errors are shown in the text; run as `mos_code.run [file-or-folder ...]`; uses the bundled JetBrains Mono font ([screenshot](docs/screenshots/code.png)) |
 | `mosdesk/apps/cube.c` | `0:/programs/mos_cube.run` | 3D cube with FarcadeGL: built-in lighting or an FGSL shader (L / S keys) |
 | `mosdesk/apps/edit.c` | `0:/programs/mos_edit.run` | Text editor with file dialogs, find and replace, undo; asks before it drops your changes |
 | `mosdesk/apps/golf.c` | `0:/programs/mos_golf.run` | Mini golf |

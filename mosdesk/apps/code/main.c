@@ -23,6 +23,9 @@
  *   the command palette (Ctrl+Shift+P: save all, sort lines, upper/lower
  *   case, trim trailing whitespace, line endings ...), and the last
  *   session's files and folder reopened when Code starts without files.
+ *   F5 builds with the gcc in 0:/gcc and runs, with output, typed input and
+ *   the compiler's messages in the text (run.h); New project, find in files
+ *   (Ctrl+Shift+F), go to definition (F12, Ctrl+click) and back (Alt+Left).
  *
  * Notes
  *   - Code is drawn in JetBrains Mono (0:/programs/mosdesk/fonts/); if the
@@ -74,7 +77,10 @@ static uint64_t code_next_event(uint32_t id, syscall_window_event_t* ev) {
 #include "stdlib.h"
 #include "string.h"
 #include "x86_64/user_usb.h"
+#include "process.h"
 #include "syntax.h"
+#include "problems.h"
+#include "symbols.h"
 #if defined(__has_include)
 #if __has_include("../../settings.h")
 #include "../../settings.h"      /* MOSdesk: the user's home folder */
@@ -96,7 +102,7 @@ int   memcmp(const void* a, const void* b, unsigned long n);
 #define TABW        4
 #define MAX_MATCHES 50000
 #define TREE_MAX    4000
-#define DIR_MAX     400
+#define DIR_MAX     1024
 #define PATH_MAX_   192
 
 #define TAB_H       34
@@ -109,10 +115,10 @@ int   memcmp(const void* a, const void* b, unsigned long n);
 #define GUT_PAD     14
 
 /* USB HID usage codes (what easyui's ONKEY delivers) */
-enum { K_A = 4, K_B = 5, K_C = 6, K_D = 7, K_F = 9, K_G = 10, K_H = 11, K_K = 14, K_L = 15, K_N = 17,
+enum { K_A = 4, K_B = 5, K_C = 6, K_D = 7, K_F = 9, K_G = 10, K_H = 11, K_J = 13, K_K = 14, K_L = 15, K_N = 17,
        K_O = 18, K_P = 19, K_S = 22, K_V = 25, K_W = 26, K_X = 27, K_Y = 28, K_Z = 29, K_1 = 30, K_0 = 39,
        K_ENTER = 40, K_ESC = 41, K_BACKSPACE = 42, K_TAB = 43, K_SPACE = 44, K_MINUS = 45, K_EQUAL = 46,
-       K_LBRACKET = 47, K_RBRACKET = 48, K_SLASH = 56, K_F3 = 60, K_F5 = 62, K_HOME = 74, K_PGUP = 75,
+       K_LBRACKET = 47, K_RBRACKET = 48, K_SLASH = 56, K_F3 = 60, K_F5 = 62, K_F8 = 65, K_F12 = 69, K_HOME = 74, K_PGUP = 75,
        K_DELETE = 76, K_END = 77, K_PGDN = 78, K_RIGHT = 79, K_LEFT = 80, K_DOWN = 81, K_UP = 82,
        K_KPMINUS = 86, K_KPPLUS = 87, K_KPENTER = 88 };
 enum { M_SHIFT = 1, M_CTRL = 2, M_ALT = 4 };
@@ -281,11 +287,13 @@ static void doc_free(Doc* d) {
     free(d->text); free(d->ls); free(d->st); free(d->ed); free(d->arena); free(d);
 }
 
+static void prob_shift(Doc* d, int l0, int r, int k, int whole);
 /* Applies a replacement to the text and the line index. */
 static void doc_apply(Doc* d, int pos, int rem, const char* ins, int il) {
     int l0 = line_of(d, pos), r = 0, k = 0, i, tail, delta = il - rem, j;
     for (i = pos; i < pos + rem; i++) if (d->text[i] == '\n') r++;
     for (i = 0; i < il; i++) if (ins[i] == '\n') k++;
+    prob_shift(d, l0, r, k, pos == d->ls[l0]);
     memmove(d->text + pos + il, d->text + pos + rem, (size_t)(d->len - pos - rem));
     memcpy(d->text + pos, ins, (size_t)il);
     d->len += delta;
@@ -1109,7 +1117,7 @@ static void apply_font(void) {
 /* ===========================================================================
  *  UI state: text fields, find, layout
  * =========================================================================== */
-enum { F_EDITOR = 0, F_FIND, F_REPL, F_GOTO, F_PAL };
+enum { F_EDITOR = 0, F_FIND, F_REPL, F_GOTO, F_PAL, F_PANEL, F_NAME };
 typedef struct { char buf[160]; int len, caret, all; } Field;
 static Field fFind, fRepl, fGoto;
 static int focus = F_EDITOR, findOpen, replOpen, gotoOpen, matchCase;
@@ -1121,7 +1129,7 @@ static void field_set(Field* f, const char* s) {
 }
 static void field_insert(Field* f, const char* s, int n) {
     int i;
-    if (f->all) { f->len = 0; f->caret = 0; f->all = 0; }
+    if (f->all) { f->len = 0; f->caret = 0; f->all = 0; f->buf[0] = 0; }
     for (i = 0; i < n && f->len < (int)sizeof f->buf - 2; i++) {
         unsigned char c = (unsigned char)s[i];
         if (c < 32 || c > 126) continue;
@@ -1311,15 +1319,19 @@ static void bracket_update(void) {
 /* ===========================================================================
  *  Layout
  * =========================================================================== */
-typedef struct { int W, H, sbw, ex, ey, ew, eh, gw, tx, tvw, tvh, needH; } Lay;
+typedef struct { int W, H, sbw, ex, ey, ew, eh, gw, tx, tvw, tvh, needH, ph; } Lay;     /* ph: the panel's height, 0 when closed */
 static Lay L;
+enum { PT_OUTPUT, PT_PROBLEMS, PT_SEARCH, PT_N };
+static int panelOpen, panelTab, panelH = 200, panelTop[PT_N], panelSel[PT_N], probStepped;
 
 static int digits_of(int v) { int n = 1; while (v >= 10) { v /= 10; n++; } return n; }
 static void calc_layout(void) {
     Doc* d = D;
     L.W = easyui.width(); L.H = easyui.height();
     L.sbw = sbOn ? iclamp(sbW, SB_W_MIN, imax(SB_W_MIN, imin(SB_W_MAX, L.W - 260))) : 0;
-    L.ex = L.sbw; L.ey = TAB_H; L.ew = L.W - L.sbw; L.eh = imax(40, L.H - TAB_H - STATUS_H);
+    L.ex = L.sbw; L.ey = TAB_H; L.ew = L.W - L.sbw;
+    L.ph = panelOpen && L.H > 260 ? iclamp(panelH, 90, L.H - TAB_H - STATUS_H - 100) : 0;
+    L.eh = imax(40, L.H - TAB_H - STATUS_H - L.ph);
     L.gw = imax(3, digits_of(d->nl)) * CW + 2 * GUT_PAD;
     L.tx = L.ex + L.gw;
     L.tvw = imax(40, L.ew - L.gw - SCROLL_W);
@@ -1349,11 +1361,12 @@ static void reveal(void) {
 }
 
 /* ---- tab bar ---- */
+#define TOOLS_W 172                                      /* right of the tabs: + | Run v | commands */
 static int tabX[MAX_TABS], tabWd[MAX_TABS], tabScroll;
 static int UI_H = 15;                                    /* height of one line of UI text */
 static int TW(const char* s) { return easyui.textwidth(s, 1); }
 static void tab_geom(void) {
-    int i, sum = 0, avail = L.W - 38, x = 0;
+    int i, sum = 0, avail = L.W - TOOLS_W - 4, x = 0;
     for (i = 0; i < ntabs; i++) { tabWd[i] = iclamp(TW(tabs[i]->name) + 16 + 28, 96, 210); sum += tabWd[i]; }
     if (sum > avail) {
         for (i = 0; i < ntabs; i++) tabWd[i] = imax(64, tabWd[i] * avail / sum);
@@ -1418,11 +1431,14 @@ static void update_title(void) {
 
 static void dlg_open(int kind, Doc* d) { dlgKind = kind; dlgDoc = d; dlgSel = 0; easyui.redraw(); }
 static void session_save(void);
+static void job_quit(void);
+static void build_after_save(int saved);
 static void continue_quit(void) {
     int i;
     for (i = 0; i < ntabs; i++)
         if (tabs[i]->modified && !tabs[i]->discard) { tab_activate(i); quitting = 1; dlg_open(DLG_QUIT, tabs[i]); return; }
     session_save();
+    job_quit();
     easyui.quit();
 }
 static void close_tab_request(int i) {
@@ -1453,18 +1469,19 @@ static void on_saveas_done(int chosen) {
     Doc* d = saveAsDoc; int kind = pendKind; Doc* pd = pendDoc;
     saveAsDoc = 0; pendKind = DLG_NONE; pendDoc = 0;
     if (!d || tab_index(d) < 0) return;
-    if (!chosen) { quitting = 0; return; }
+    if (!chosen) { quitting = 0; build_after_save(0); return; }
     {
         char path[PATH_MAX_];
         path_resolve(easyui.pickedpath(), path, sizeof path);
-        if (!do_save_to(d, path)) { quitting = 0; return; }
+        if (!do_save_to(d, path)) { quitting = 0; build_after_save(0); return; }
     }
     if (kind == DLG_CLOSE && pd == d) { int i = tab_index(d); if (i >= 0) tab_remove(i); }
     else if (kind == DLG_QUIT) continue_quit();
+    else build_after_save(1);
 }
 static void start_save_as(Doc* d) {
     saveAsDoc = d;
-    easyui.savefile("Save As", dialog_folder(), d->untitled ? "untitled.txt" : d->name, on_saveas_done);
+    easyui.savefile("Save As", dialog_folder(), d->untitled ? (has_main(d->text, d->len) ? "untitled.c" : "untitled.txt") : d->name, on_saveas_done);
 }
 /* 1 saved, 0 failed, 2 a Save As dialog was opened */
 static int save_doc(Doc* d) {
@@ -1532,7 +1549,9 @@ static void do_goto(void) {
  * =========================================================================== */
 static int dragVsb, dragHsb;                             /* scrollbar thumbs being dragged */
 static int hoverId;                                      /* what the pointer is over, see hover_at() */
-enum { H_NONE = 0, H_PLUS = 1, H_VSB, H_HSB, H_SPLIT, H_TAB = 1000, H_CLOSE = 2000, H_ROW = 3000, H_FG = 4000, H_DLG = 5000, H_START = 6000 };
+enum { H_NONE = 0, H_PLUS = 1, H_VSB, H_HSB, H_SPLIT, H_TAB = 1000, H_CLOSE = 2000, H_ROW = 3000, H_FG = 4000, H_DLG = 5000, H_START = 6000,
+       H_RUN = 7000, H_RUNMENU, H_COMMANDS, H_PSPLIT, H_PANEL, H_PSB, H_PTAB = 7100, H_PBTN = 7200, H_MENU = 7300, H_NP = 7400, H_PROW = 100000 };
+static int dragPanel, dragPsb;
 
 static void R(int x, int y, int w, int h, uint32_t c) { if (w > 0 && h > 0) easyui.fillrect(x, y, w, h, c); }
 static void T(int x, int y, const char* s, uint32_t c) { easyui.drawtext(x, y, s, c, 1); }
@@ -1588,6 +1607,14 @@ static int hsb_thumb(int* tx, int* tw) {
 static void draw_occurrences(int line, int y, int x0);
 static void draw_completion(void);
 static void draw_palette(void);
+static void draw_line_problems(int line, int y, int x0);
+static void draw_panel(void);
+static void draw_menu(void);
+static void draw_new_project(void);
+static int prob_kind_at(int line);
+static uint32_t kind_color(int kind);
+static int menu_is_open(void);
+static int job_state(void);                              /* 0 nothing, 1 building, 2 a program runs */
 /* The list on an empty new document: what to do next. */
 #define START_N 6
 static int start_shown(void) { return D->len == 0 && D->untitled && L.tvw >= 320 && L.tvh >= START_N * 32 + 40; }
@@ -1682,17 +1709,18 @@ static void draw_editor(void) {
                 if (k < ncell && cells[k] != ' ') { rs = k; rc = ccol[k]; }
             }
         }
+        draw_line_problems(i, y, x0);
         /* caret */
-        if (caretOn && i == cl) {
+        if (caretOn && i == cl && focus != F_PANEL && focus != F_NAME) {
             int x = x0 + cell_of(d, i, d->caret - a) * CW;
             R(x, y + 2, 2, LH - 4, 0xFFE6E6E6);
         }
     }
     /* an empty new document says what to do next */
     if (start_shown()) {
-        static const char* names[] = { "Open file", "Open folder", "Go to file", "Find", "Show or hide the sidebar", "Close tab" };
-        static const char* keys[] = { "Ctrl+O", "Ctrl+Shift+O", "Ctrl+P", "Ctrl+F", "Ctrl+B", "Ctrl+W" };
-        static const int icons[] = { EASYUI_ICON_OPEN, EASYUI_ICON_OPEN, EASYUI_ICON_SEARCH, EASYUI_ICON_SEARCH, EASYUI_ICON_LIST, EASYUI_ICON_CLOSE };
+        static const char* names[] = { "New project", "Open file", "Open folder", "Go to file", "Find in files", "All commands" };
+        static const char* keys[] = { "Ctrl+Shift+N", "Ctrl+O", "Ctrl+Shift+O", "Ctrl+P", "Ctrl+Shift+F", "Ctrl+Shift+P" };
+        static const int icons[] = { EASYUI_ICON_NEW, EASYUI_ICON_TEXT, EASYUI_ICON_OPEN, EASYUI_ICON_FORWARD, EASYUI_ICON_SEARCH, EASYUI_ICON_LIST };
         int k, r_[4];
         for (k = 0; k < START_N; k++) {
             int hot = hoverId == H_START + k; start_rect(k, r_);
@@ -1708,9 +1736,10 @@ static void draw_editor(void) {
     R(L.ex, L.ey, L.gw, L.eh, C_BG);
     clipr(L.ex, L.ey, L.gw, L.tvh);
     for (i = first; i < last; i++) {
-        char num[12]; int y = L.ey + i * LH - sy;
+        char num[12]; int y = L.ey + i * LH - sy, pk = prob_kind_at(i);
         u2s(i + 1, num);
-        code_text(L.tx - GUT_PAD - (int)strlen(num) * CW, y + toff, num, i == cl ? C_GUTTER_HI : C_GUTTER);
+        if (pk) easyui.fillcircle(L.ex + 6, y + LH / 2, 3, kind_color(pk));
+        code_text(L.tx - GUT_PAD - (int)strlen(num) * CW, y + toff, num, pk ? kind_color(pk) : i == cl ? C_GUTTER_HI : C_GUTTER);
     }
     unclip();
 
@@ -1779,7 +1808,7 @@ static void draw_tabs(void) {
     R(0, 0, L.W, TAB_H, C_TABBAR);
     R(0, TAB_H - 1, L.W, 1, C_BORDER);
     tab_geom();
-    clipr(0, 0, L.W - 36, TAB_H);
+    clipr(0, 0, L.W - TOOLS_W - 2, TAB_H);
     for (i = 0; i < ntabs; i++) {
         Doc* d = tabs[i]; int x = tabX[i] - tabScroll, w = tabWd[i], act = i == cur, hot = hoverId == H_TAB + i || hoverId == H_CLOSE + i;
         char t[80];
@@ -1799,11 +1828,19 @@ static void draw_tabs(void) {
         }
     }
     unclip();
-    {   /* the + button */
-        int x = L.W - 34;
-        R(x, 0, 34, TAB_H - 1, C_TABBAR);
-        if (hoverId == H_PLUS) R(x + 5, 6, 24, 22, 0xFF33353A);
-        R(x + 11, TAB_H / 2 - 1, 12, 2, 0xFFA9AEB8); R(x + 16, TAB_H / 2 - 6, 2, 12, 0xFFA9AEB8);
+    {   /* new tab | Run, or Stop, with its menu | all commands */
+        int x = L.W - TOOLS_W, js = job_state(); const char* t = js ? "Stop" : "Run";
+        R(x, 0, TOOLS_W, TAB_H - 1, C_TABBAR);
+        if (hoverId == H_PLUS) easyui.fillroundrect(x + 5, 5, 26, 24, 4, 0xFF33353Au);
+        easyui.drawicon(EASYUI_ICON_PLUS, x + 10, 9, 16, 0xFFA9AEB8u);
+        easyui.fillroundrect(x + 38, 5, 94, 24, 5, 0xFF2B2D31u);
+        if (hoverId == H_RUN) easyui.fillroundrect(x + 38, 5, 68, 24, 5, 0xFF3A3C42u);
+        if (hoverId == H_RUNMENU || menu_is_open()) easyui.fillroundrect(x + 107, 5, 25, 24, 5, 0xFF3A3C42u);
+        easyui.drawicon(js ? EASYUI_ICON_STOP : EASYUI_ICON_PLAY, x + 45, 9, 16, js ? C_DANGER : 0xFF8FCB7Bu);
+        T(x + 67, (TAB_H - UI_H) / 2, t, 0xFFE6E6E6u);
+        easyui.drawicon(EASYUI_ICON_DOWN, x + 113, 11, 13, 0xFFA9AEB8u);
+        if (hoverId == H_COMMANDS) easyui.fillroundrect(x + 139, 5, 28, 24, 4, 0xFF33353Au);
+        easyui.drawicon(EASYUI_ICON_LIST, x + 145, 9, 16, 0xFFA9AEB8u);
     }
 }
 
@@ -1944,12 +1981,15 @@ static void on_canvas_draw(int v) {
     clamp_scroll();
     R(0, 0, L.W, L.H, C_BG);
     draw_editor();
+    draw_panel();
     draw_sidebar();
     draw_tabs();
     draw_status();
     draw_overlays();
     draw_completion();
     draw_palette();
+    draw_new_project();
+    draw_menu();
     draw_dialog();
     update_title();
 }
@@ -2006,9 +2046,15 @@ static void on_auto_tick(int t) {
     drag_update(x, y);
 }
 
+static int menu_hover(int x, int y);
+static int np_hover(int x, int y);
+static int np_is_open(void);
+static int panel_hover(int x, int y);
 static int hover_at(int x, int y) {
     int i, bottom = L.H - STATUS_H;
     if (dlgKind) { int r[3][4], box[4]; dlg_rects(r, box); for (i = 0; i < 3; i++) if (in_rect(x, y, r[i])) return H_DLG + i; return H_NONE; }
+    if (menu_is_open()) return menu_hover(x, y);
+    if (np_is_open()) return np_hover(x, y);
     overlay_geom();
     if (findOpen && in_rect(x, y, fr[FG_BAR])) {
         for (i = FG_CASE; i <= FG_CLOSE; i++) if (in_rect(x, y, fr[i])) return H_FG + i;
@@ -2016,7 +2062,10 @@ static int hover_at(int x, int y) {
         return H_NONE;
     }
     if (y < TAB_H) {
-        if (x >= L.W - 34) return H_PLUS;
+        if (x >= L.W - TOOLS_W) {
+            x -= L.W - TOOLS_W;
+            return x < 34 ? H_PLUS : x < 38 ? H_NONE : x < 107 ? H_RUN : x < 133 ? H_RUNMENU : x < 137 ? H_NONE : H_COMMANDS;
+        }
         tab_geom();
         for (i = 0; i < ntabs; i++) {
             int tx = tabX[i] - tabScroll;
@@ -2034,6 +2083,7 @@ static int hover_at(int x, int y) {
         return H_NONE;
     }
     if (sbOn && x >= L.sbw - 2 && x <= L.sbw + 3) return H_SPLIT;
+    if ((i = panel_hover(x, y)) != H_NONE) return i;
     if (x >= L.ex + L.ew - SCROLL_W && y < L.ey + L.tvh) return H_VSB;
     if (L.needH && y >= L.ey + L.tvh) return H_HSB;
     if (start_shown()) { int r[4]; for (i = 0; i < START_N; i++) { start_rect(i, r); if (in_rect(x, y, r)) return H_START + i; } }
@@ -2059,6 +2109,11 @@ static void find_changed(void) {
 static int pal_click(int x, int y);
 static int comp_click(int x, int y);
 static void start_click(int i);
+static void menu_press(int x, int y);
+static void np_press(int x, int y);
+static int panel_press(int x, int y);
+static void tool_press(int h);
+static void go_definition(void);
 static void on_press(int v) {
     int x, y, b, i, bottom;
     (void)v;
@@ -2069,6 +2124,8 @@ static void on_press(int v) {
         for (i = 0; i < 3; i++) if (in_rect(x, y, r[i])) { dlg_choose(i); return; }
         return;
     }
+    if (menu_is_open()) { menu_press(x, y); return; }
+    if (np_is_open()) { np_press(x, y); return; }
     if (pal_click(x, y) || comp_click(x, y)) return;
     overlay_geom();
     if (findOpen && in_rect(x, y, fr[FG_BAR])) {
@@ -2086,6 +2143,7 @@ static void on_press(int v) {
 
     if (y < TAB_H) {
         int h = hover_at(x, y);
+        if (h >= H_RUN && h <= H_COMMANDS) { tool_press(h); return; }
         if (h == H_PLUS) new_tab();
         else if (h >= H_CLOSE && h < H_CLOSE + MAX_TABS) close_tab_request(h - H_CLOSE);
         else if (h >= H_TAB && h < H_TAB + MAX_TABS) tab_activate(h - H_TAB);
@@ -2101,6 +2159,7 @@ static void on_press(int v) {
         }
         return;
     }
+    if (panel_press(x, y)) return;
     focus = F_EDITOR;
     if (hover_at(x, y) >= H_START && hover_at(x, y) < H_START + START_N) { start_click(hover_at(x, y) - H_START); return; }
     if (x >= L.ex + L.ew - SCROLL_W && y < L.ey + L.tvh) {                     /* vertical scrollbar */
@@ -2132,6 +2191,7 @@ static void on_press(int v) {
         else clickCount = 1;
         lastClickT = now; lastClickX = x; lastClickY = y;
         D->merge = 0;
+        if (g_mods & M_CTRL) { D->caret = D->anchor = q; clickCount = 0; go_definition(); return; }
         if (clickCount == 1) {
             if (g_mods & M_SHIFT) D->caret = q; else D->caret = D->anchor = q;
             dragSel = 1;
@@ -2150,8 +2210,9 @@ static void on_press(int v) {
         if (!autoTimer) autoTimer = easyui.settimer(40, on_auto_tick);
     }
 }
-static void on_release(int v) { (void)v; dragSel = dragVsb = dragHsb = dragSplit = 0; }
+static void on_release(int v) { (void)v; dragSel = dragVsb = dragHsb = dragSplit = dragPanel = dragPsb = 0; }
 
+static void panel_drag(int y);
 static void on_move(int x, int y, int b) {
     int h;
     if (x < 0 || y < 0) return;
@@ -2169,6 +2230,8 @@ static void on_move(int x, int y, int b) {
         easyui.redraw(); return;
     }
     if (dragSplit && (b & 1)) { sbW = iclamp(x, SB_W_MIN, SB_W_MAX); easyui.redraw(); return; }
+    if (dragPanel && (b & 1)) { panelH = iclamp(L.H - STATUS_H - y, 90, imax(90, L.H - TAB_H - STATUS_H - 100)); easyui.redraw(); return; }
+    if (dragPsb && (b & 1)) { panel_drag(y); easyui.redraw(); return; }
     if (dragSel && (b & 1)) { drag_update(x, y); easyui.redraw(); return; }
     h = hover_at(x, y);
     if (h != hoverId) { hoverId = h; easyui.redraw(); }
@@ -2176,11 +2239,12 @@ static void on_move(int x, int y, int b) {
 
 static int pal_wheel(int v);
 static int compOpen;
+static void panel_scroll(int rowsBy);
 static void on_wheel(int v) {
     int x, y, b;
     easyui.mouse(&x, &y, &b);
     calc_layout();
-    if (dlgKind) return;
+    if (dlgKind || np_is_open() || menu_is_open()) return;
     if (pal_wheel(v)) return;
     compOpen = 0;
     if (g_mods & M_CTRL) {                                    /* Ctrl+wheel: font size */
@@ -2189,6 +2253,7 @@ static void on_wheel(int v) {
         return;
     }
     if (sbOn && x < L.sbw) { treeScroll -= v * ROW_H * 3; if (treeScroll < 0) treeScroll = 0; return; }
+    if (L.ph && y >= L.H - STATUS_H - L.ph) { panel_scroll(-v * 3); return; }
     if (g_mods & M_SHIFT) { D->scrollX -= v * CW * 8; clamp_scroll(); return; }
     D->targetY = iclamp(D->targetY - v * LH * 3, 0, max_scroll_y());
     start_scroll_anim();
@@ -2242,6 +2307,7 @@ static void comp_sort(void) {                                 /* shorter first, 
         strlcpy_safe(compWord[j + 1], t, sizeof compWord[0]);
     }
 }
+static void comp_headers(const char* pre, int pl);
 /* Recomputes the list for the word before the caret; closes it when there is none. */
 static void comp_update(int minLen) {
     Doc* d = D; char pre[48]; int s = word_start(d, d->caret), pl = d->caret - s, i;
@@ -2250,6 +2316,7 @@ static void comp_update(int minLen) {
     memcpy(pre, d->text + s, (size_t)pl); pre[pl] = 0;
     comp_collect(d, pre, pl, s);
     for (i = 0; i < ntabs && compN < COMP_MAX; i++) if (tabs[i] != d) comp_collect(tabs[i], pre, pl, -1);
+    if (compN < COMP_MAX) comp_headers(pre, pl);
     if (!compN) { compOpen = 0; return; }
     comp_sort();
     compStart = s; compOpen = 1; compSel = 0; compScroll = 0;
@@ -2352,7 +2419,7 @@ static void draw_occurrences(int line, int y, int x0) {
  * order, closer together and at word starts first). */
 #define QO_FILES 3000
 #define PAL_SHOW 12
-enum { PAL_NONE, PAL_FILES, PAL_COMMANDS };
+enum { PAL_NONE, PAL_FILES, PAL_COMMANDS, PAL_SEARCH, PAL_ARGS };     /* the last two only ask for a line of text */
 static int palMode, palSel, palScroll;
 static Field fPal;
 static char (*qoPath)[PATH_MAX_]; static int qoCount;           /* files under the sidebar folder */
@@ -2361,8 +2428,16 @@ static int palItems[QO_FILES], palScores[QO_FILES], palN;
 typedef struct { const char* name; const char* keys; int id; } Cmd;
 enum { CMD_NEW = 1, CMD_OPEN, CMD_OPEN_FOLDER, CMD_SAVE, CMD_SAVE_AS, CMD_SAVE_ALL, CMD_CLOSE, CMD_FIND, CMD_REPLACE,
        CMD_GOTO, CMD_SIDEBAR, CMD_ZOOM_IN, CMD_ZOOM_OUT, CMD_ZOOM_RESET, CMD_COMMENT, CMD_DUPLICATE, CMD_DELETE_LINE,
-       CMD_UPPER, CMD_LOWER, CMD_TRIM, CMD_TRIM_TOGGLE, CMD_SORT, CMD_CRLF, CMD_REFRESH, CMD_QUICK_OPEN, CMD_COMPLETE };
+       CMD_UPPER, CMD_LOWER, CMD_TRIM, CMD_TRIM_TOGGLE, CMD_SORT, CMD_CRLF, CMD_REFRESH, CMD_QUICK_OPEN, CMD_COMPLETE,
+       CMD_RUN, CMD_BUILD, CMD_RUN_FILE, CMD_STOP, CMD_ARGS, CMD_WARNINGS, CMD_FULL_SPEED, CMD_NEW_PROJECT, CMD_PANEL, CMD_NEXT_PROBLEM,
+       CMD_PREV_PROBLEM, CMD_FIND_FILES, CMD_DEFINITION, CMD_BACK, CMD_COMMANDS };
 static const Cmd k_cmds[] = {
+    { "Build and run", "F5", CMD_RUN }, { "Build", "Ctrl+Shift+B", CMD_BUILD }, { "Build and run only this file", "", CMD_RUN_FILE },
+    { "Stop the program or the build", "Shift+F5", CMD_STOP }, { "Arguments for the program...", "", CMD_ARGS },
+    { "Compiler warnings: on/off", "", CMD_WARNINGS }, { "Optimise fully (builds slower): on/off", "", CMD_FULL_SPEED }, { "New project...", "Ctrl+Shift+N", CMD_NEW_PROJECT },
+    { "Next problem", "F8", CMD_NEXT_PROBLEM }, { "Previous problem", "Shift+F8", CMD_PREV_PROBLEM },
+    { "Show or hide the output panel", "Ctrl+J", CMD_PANEL }, { "Find in files...", "Ctrl+Shift+F", CMD_FIND_FILES },
+    { "Go to definition", "F12", CMD_DEFINITION }, { "Go back", "Alt+Left", CMD_BACK },
     { "New file", "Ctrl+N", CMD_NEW }, { "Open file...", "Ctrl+O", CMD_OPEN },
     { "Open folder...", "Ctrl+Shift+O", CMD_OPEN_FOLDER }, { "Go to file...", "Ctrl+P", CMD_QUICK_OPEN },
     { "Save", "Ctrl+S", CMD_SAVE }, { "Save as...", "Ctrl+Shift+S", CMD_SAVE_AS }, { "Save all", "", CMD_SAVE_ALL },
@@ -2374,7 +2449,7 @@ static const Cmd k_cmds[] = {
     { "Delete line", "Ctrl+Shift+K", CMD_DELETE_LINE }, { "Selection to upper case", "", CMD_UPPER },
     { "Selection to lower case", "", CMD_LOWER }, { "Sort selected lines", "", CMD_SORT },
     { "Trim trailing whitespace", "", CMD_TRIM }, { "Trim trailing whitespace on save: on/off", "", CMD_TRIM_TOGGLE },
-    { "Line endings: LF / CRLF", "", CMD_CRLF }, { "Refresh folder", "F5", CMD_REFRESH },
+    { "Line endings: LF / CRLF", "", CMD_CRLF }, { "Refresh folder", "", CMD_REFRESH },
 };
 #define NCMDS ((int)(sizeof k_cmds / sizeof k_cmds[0]))
 
@@ -2422,6 +2497,7 @@ static const char* pal_text(int item) {                                    /* wh
     }
 }
 static void pal_filter(void) {
+    if (palMode >= PAL_SEARCH) { palN = 0; return; }
     int total = palMode == PAL_COMMANDS ? NCMDS : qoCount, i, j;
     palN = 0;
     for (i = 0; i < total && palN < QO_FILES; i++) {
@@ -2446,6 +2522,7 @@ static void pal_open(int mode) {
 }
 static void pal_rect(int r[4]) {
     r[2] = imin(620, L.W - 40); r[0] = (L.W - r[2]) / 2; r[1] = TAB_H + 8;
+    if (palMode >= PAL_SEARCH) { r[3] = 44 + ROW_H + 4; return; }
     r[3] = 44 + imax(1, imin(palN, PAL_SHOW)) * ROW_H + 8;
 }
 
@@ -2502,9 +2579,36 @@ static void sort_lines(void) {
     free(st); free(ln); free(out);
 }
 
+static void build_start(int run, int onlyFile);
+static void job_stop(void);
+static void np_open(void);
+static void prob_step(int dir);
+static void go_back(void);
+static void search_start(const char* q);
+static int noWarnings, fullSpeed; static char runArgs[160];
 static void run_command(int id) {
     int i, n;
     switch (id) {
+        case CMD_RUN: build_start(1, 0); return;
+        case CMD_BUILD: build_start(0, 0); return;
+        case CMD_RUN_FILE: build_start(1, 1); return;
+        case CMD_STOP: job_stop(); return;
+        case CMD_ARGS: pal_open(PAL_ARGS); field_set(&fPal, runArgs); fPal.all = fPal.len > 0; return;
+        case CMD_WARNINGS: noWarnings = !noWarnings; set_msg(noWarnings ? "Warnings are off" : "Warnings are on", 0); return;
+        case CMD_FULL_SPEED: fullSpeed = !fullSpeed; set_msg(fullSpeed ? "Fully optimised from the next build on" : "Builds quickly from the next build on", 0); return;
+        case CMD_NEW_PROJECT: np_open(); return;
+        case CMD_PANEL: panelOpen = !panelOpen; if (!panelOpen && focus == F_PANEL) focus = F_EDITOR; return;
+        case CMD_NEXT_PROBLEM: prob_step(1); return;
+        case CMD_PREV_PROBLEM: prob_step(-1); return;
+        case CMD_DEFINITION: go_definition(); return;
+        case CMD_BACK: go_back(); return;
+        case CMD_COMMANDS: pal_open(PAL_COMMANDS); return;
+        case CMD_FIND_FILES: {
+            char w[sizeof fPal.buf]; n = sel_b(D) - sel_a(D); w[0] = 0;
+            if (n > 0 && n < 100 && line_of(D, sel_a(D)) == line_of(D, sel_b(D))) { memcpy(w, D->text + sel_a(D), (size_t)n); w[n] = 0; }
+            pal_open(PAL_SEARCH); if (w[0]) { field_set(&fPal, w); fPal.all = 1; }
+            return;
+        }
         case CMD_NEW: new_tab(); break;
         case CMD_OPEN: easyui.pickfile("Open file", dialog_folder(), 0, on_open_done); break;
         case CMD_OPEN_FOLDER: easyui.pickfolder("Open folder", dialog_folder(), on_folder_done); break;
@@ -2542,11 +2646,17 @@ static void run_command(int id) {
     after_edit();
 }
 static void start_click(int i) {
-    static const int ids[START_N] = { CMD_OPEN, CMD_OPEN_FOLDER, CMD_QUICK_OPEN, CMD_FIND, CMD_SIDEBAR, CMD_CLOSE };
+    static const int ids[START_N] = { CMD_NEW_PROJECT, CMD_OPEN, CMD_OPEN_FOLDER, CMD_QUICK_OPEN, CMD_FIND_FILES, CMD_COMMANDS };
     run_command(ids[i]);
 }
 static void pal_choose(void) {
     int mode = palMode, item;
+    if (mode >= PAL_SEARCH) {
+        palMode = PAL_NONE; focus = F_EDITOR;
+        if (mode == PAL_SEARCH) search_start(fPal.buf);
+        else { strlcpy_safe(runArgs, fPal.buf, sizeof runArgs); set_msg(runArgs[0] ? "Used from the next run on" : "The program gets no arguments", 0); }
+        return;
+    }
     if (palSel < 0 || palSel >= palN) { palMode = PAL_NONE; return; }
     item = palItems[palSel];
     palMode = PAL_NONE;
@@ -2575,7 +2685,15 @@ static void draw_palette(void) {
     R(r[0], r[1], r[2], r[3], C_PANEL);
     easyui.drawrect(r[0], r[1], r[2], r[3], 0xFF3B3D43);
     fr2[0] = r[0] + 8; fr2[1] = r[1] + 8; fr2[2] = r[2] - 16; fr2[3] = 28;
-    draw_field(fr2, &fPal, F_PAL, palMode == PAL_FILES ? "Go to file (type part of its name)" : "Run a command");
+    draw_field(fr2, &fPal, F_PAL, palMode == PAL_FILES ? "Go to file (type part of its name)" :
+               palMode == PAL_COMMANDS ? "Run a command" : palMode == PAL_SEARCH ? "Find in files" : "Arguments");
+    if (palMode >= PAL_SEARCH) {
+        char h[PATH_MAX_ + 90], t[PATH_MAX_ + 90];
+        if (palMode == PAL_ARGS) strlcpy_safe(h, "What the program gets as argv. Put \"several words\" in quotes.", sizeof h);
+        else { strlcpy_safe(h, "Enter searches ", sizeof h); cat(h, sizeof h, treeRoot); cat(h, sizeof h, ". With a capital letter, case counts."); }
+        fit(t, sizeof t, h, r[2] - 32, 0); T(r[0] + 16, r[1] + 44, t, C_MUTED);
+        return;
+    }
     if (!palN) T(r[0] + 16, r[1] + 48, palMode == PAL_FILES && !qoCount ? "No files in this folder" : "Nothing matches", C_MUTED);
     for (i = 0; i < rows; i++) {
         int k = palScroll + i, item = palItems[k], y = r[1] + 44 + i * ROW_H;
@@ -2636,6 +2754,8 @@ static void session_save(void) {
     cat(buf, sizeof buf, "root "); cat(buf, sizeof buf, treeRoot); cat(buf, sizeof buf, "\n");
     cat(buf, sizeof buf, "current "); cat_num(buf, sizeof buf, cur); cat(buf, sizeof buf, "\n");
     if (trimOnSave) cat(buf, sizeof buf, "trim 1\n");
+    if (fullSpeed) cat(buf, sizeof buf, "optimise 1\n");
+    if (noWarnings) cat(buf, sizeof buf, "nowarn 1\n");
     for (i = 0; i < ntabs; i++)
         if (!tabs[i]->untitled && tabs[i]->path[0]) { cat(buf, sizeof buf, "file "); cat(buf, sizeof buf, tabs[i]->path); cat(buf, sizeof buf, "\n"); }
     o = (int)strlen(buf);
@@ -2665,11 +2785,30 @@ static int session_restore(char* root, int rootCap) {
         if (!strncmp(line, "root ", 5) && mos_is_dir(line + 5) == 1) strlcpy_safe(root, line + 5, (size_t)rootCap);
         else if (!strncmp(line, "current ", 8)) want = atoi(line + 8);
         else if (!strncmp(line, "trim 1", 6)) trimOnSave = 1;
+        else if (!strncmp(line, "nowarn 1", 8)) noWarnings = 1;
+        else if (!strncmp(line, "optimise 1", 10)) fullSpeed = 1;
         else if (!strncmp(line, "file ", 5) && mos_exists(line + 5) == 1 && open_file(line + 5)) opened++;
         line = e;
     }
     if (opened) cur = iclamp(want, 0, ntabs - 1);
     return opened > 0;
+}
+
+#include "run.h"
+static int job_state(void) { return job; }
+static int menu_is_open(void) { return menuOpen; }
+static int np_is_open(void) { return npOpen; }
+static int prob_kind_at(int line) { const Problem* p = nprobs ? prob_at(line) : 0; return p ? p->kind : 0; }
+static void job_quit(void) { if (job) mos_task_end((uint64_t)jobPid); }
+static void build_after_save(int saved) {
+    int w = saveThenBuild;
+    saveThenBuild = 0;
+    if (w && saved) build_start(w == 2, 0);
+}
+static void tool_press(int h) {
+    if (h == H_RUN) { if (job) job_stop(); else build_start(1, 0); }
+    else if (h == H_RUNMENU) menuOpen = MENU_RUN;
+    else pal_open(PAL_COMMANDS);
 }
 
 /* ---- keys ---- */
@@ -2679,6 +2818,7 @@ static void editor_key(int key, int mods) {
     calc_layout();
     vis = imax(1, L.tvh / LH);
     if (alt && !ctrl) {
+        if (key == K_LEFT) { go_back(); return; }
         if (key == K_UP || key == K_DOWN) { if (shift) duplicate_lines(); else move_lines(key == K_UP ? -1 : 1); }
         return;
     }
@@ -2767,24 +2907,27 @@ static void on_key(int value) {
     if (key >= 0xE0) return;                                 /* a modifier key on its own */
     caretOn = 1;
     if (dlgKind) { dlg_key(key, mods); return; }
+    if (npOpen) { np_key(key, mods); return; }
+    if (menuOpen) { menuOpen = MENU_NONE; if (key == K_ESC) return; }
     if (palMode != PAL_NONE) { pal_key(key, mods); return; }
     if (ctrl && !(mods & M_ALT)) {
         if (key == K_P && !g_repeat) { pal_open(shift ? PAL_COMMANDS : PAL_FILES); return; }
         if (key == K_SPACE) { focus = F_EDITOR; comp_update(1); if (!compOpen) set_msg("No completions", 0); return; }
-        if (g_repeat && (key == K_W || key == K_N || key == K_O || key == K_S || key == K_B || key == K_F || key == K_H || key == K_G)) return;
+        if (g_repeat && (key == K_W || key == K_N || key == K_O || key == K_S || key == K_B || key == K_F || key == K_H || key == K_G || key == K_J)) return;
         switch (key) {
             case K_TAB: next_tab(shift ? -1 : 1); return;
             case K_PGDN: next_tab(1); return;
             case K_PGUP: next_tab(-1); return;
             case K_W: close_tab_request(cur); return;
-            case K_N: new_tab(); return;
+            case K_N: if (shift) np_open(); else new_tab(); return;
+            case K_J: run_command(CMD_PANEL); return;
             case K_O:
                 if (shift) easyui.pickfolder("Open folder", dialog_folder(), on_folder_done);
                 else easyui.pickfile("Open file", dialog_folder(), 0, on_open_done);
                 return;
             case K_S: if (shift) start_save_as(D); else save_doc(D); return;
-            case K_B: sbOn = !sbOn; return;
-            case K_F: open_find(0); return;
+            case K_B: if (shift) build_start(0, 0); else sbOn = !sbOn; return;
+            case K_F: if (shift) run_command(CMD_FIND_FILES); else open_find(0); return;
             case K_H: open_find(1); return;
             case K_G: open_goto(); return;
             case K_EQUAL: case K_KPPLUS: if (zoomIdx < 2) { zoomIdx++; apply_font(); reveal(); } return;
@@ -2794,9 +2937,12 @@ static void on_key(int value) {
         }
     }
     if (key == K_F3) { if (!findOpen) open_find(0); find_step(shift ? -1 : 1, 0); return; }
-    if (key == K_F5) { tree_refresh(); set_msg("Folder refreshed", 0); return; }
+    if (key == K_F5) { if (!g_repeat) { if (shift) job_stop(); else build_start(1, 0); } return; }
+    if (key == K_F8) { prob_step(shift ? -1 : 1); return; }
+    if (key == K_F12) { go_definition(); return; }
     if (key == K_ESC && (findOpen || gotoOpen)) { close_overlays(); return; }
     if (focus != F_EDITOR && ((focus == F_GOTO && gotoOpen) || (findOpen && (focus == F_FIND || focus == F_REPL)))) { field_focus_key(key, mods); return; }
+    if (focus == F_PANEL && L.ph && panel_key(key, mods)) return;
     focus = F_EDITOR;
     if (comp_key(key)) return;
     editor_key(key, mods);
