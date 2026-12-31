@@ -1,7 +1,8 @@
 /*
- * Paint - draw a picture and keep it as an .img file.
+ * Paint - draw a picture and keep it as a PNG (or BMP, or IMG) file. It opens
+ * JPEG and GIF pictures too. The image library (image.slib) does both.
  *
- *     run 0:/programs/mos_paint.run [picture.img]
+ *     run 0:/programs/mos_paint.run [picture.png]
  *
  * The left button draws, the right one erases. The wheel changes the size.
  *   Ctrl+N / O / S            new, open, save (Shift+S: under a new name)
@@ -11,7 +12,7 @@
  * A picture larger than the window is shown smaller, never cut off.
  */
 #include "easyui.h"
-#include "mosmedia.h"
+#include <slib/image.h>
 #include "find_files.h"
 #include "stdlib.h"
 #include "string.h"
@@ -356,29 +357,20 @@ static void draw(int unused) {
 /* ---- files ---- */
 
 static void open_file(const char* from) {
-    long fd = mos_open(from, SYS_O_RDONLY);
-    long bytes = fd >= 0 ? mos_size(fd) : -1;
-    uint8_t* data = bytes > 0 && bytes <= 64 * 1024 * 1024 ? (uint8_t*)malloc((size_t)bytes) : 0;
-    long got = 0;
-    while (data && got < bytes) {
-        long n = mos_read(fd, data + got, (size_t)(bytes - got));
-        if (n <= 0) break;
-        got += n;
-    }
-    if (fd >= 0) mos_close(fd);
-    mimg_info_t info;
-    uint32_t* px = 0;
-    if (data && got == bytes && mimg_info(data, (size_t)bytes, &info)) {
-        px = (uint32_t*)malloc((size_t)info.width * info.height * 4u);
-        if (px && !mimg_decode(data, (size_t)bytes, px, info.width)) { free(px); px = 0; }
-    }
-    free(data);
+    const char* why = mos_slib_error();
+    image_t* image = MOS_SLIB_READY(image) ? image_load(from, &why) : 0;
+    const int w = image ? image->width : 0, h = image ? image->height : 0;
+    const size_t count = (size_t)w * (size_t)h;
+    uint32_t* px = image ? (uint32_t*)malloc(count * 4u) : 0;
+    if (px) memcpy(px, image->pixels, count * 4u);
+    else if (image) why = "There is not enough memory.";
+    if (image) image_free(image);
     if (px)     /* see-through parts lie on the paper */
-        for (size_t i = 0; i < (size_t)info.width * info.height; i++)
+        for (size_t i = 0; i < count; i++)
             if (px[i] >> 24 != 255u) px[i] = 0xFF000000u | blend(PAPER, px[i], px[i] >> 24);
-    if (!px || !set_picture(px, (int)info.width, (int)info.height)) {
+    if (!px || !set_picture(px, w, h)) {
+        easyui.alert(EASYUI_ALERT_ERROR, "Paint can't open this picture", px ? "The picture is too large." : why);
         free(px);
-        easyui.alert(EASYUI_ALERT_ERROR, "Paint can't open this picture", "It is not an .img picture, it is damaged, or it is too large.");
         return;
     }
     drop(undo, &undo_count);
@@ -389,28 +381,15 @@ static void open_file(const char* from) {
     update_tools();
 }
 
-/* Writes a new file first: when that fails (a full disk), the old picture
- * is still there. */
+/* 1 when it was saved; else it says why. */
 static int write_file(const char* to) {
-    char fresh[EASYUI_PATH_MAX + 8];
-    const size_t cap = mimg_encode_bound((uint32_t)pic_w, (uint32_t)pic_h);
-    uint8_t* data = (uint8_t*)malloc(cap);
-    size_t n = data ? mimg_encode(pic, (uint32_t)pic_w, (uint32_t)pic_h, (uint32_t)pic_w, false, data, cap) : 0, done = 0;
-    strlcpy_safe(fresh, to, EASYUI_PATH_MAX);
-    strcpy(fresh + strlen(fresh), ".new");
-    if (mos_exists(fresh) == 1) mos_delete(fresh);
-    long fd = n && mos_is_dir(to) != 1 && mos_create(fresh, "image", "img") >= 0 ? mos_open(fresh, SYS_O_RDWR) : -1;
-    while (fd > 0 && done < n) {
-        long part = mos_fwrite(fd, data + done, n - done);
-        if (part <= 0) break;
-        done += (size_t)part;
-    }
-    if (fd > 0) mos_close(fd);
-    free(data);
-    if (!n || done != n) { mos_delete(fresh); return 0; }
-    if (mos_exists(to) == 1) mos_delete(to);
-    return mos_rename(fresh, to) == 0;
+    const char* why = mos_slib_error();
+    image_t image = {pic_w, pic_h, 0, pic};
+    if (MOS_SLIB_READY(image) && image_save(&image, to, &why)) return 1;
+    easyui.alert(EASYUI_ALERT_ERROR, "The picture was not saved", why);
+    return 0;
 }
+#define CAN_SAVE ".png;.bmp;.img"
 
 static void on_save_name(int ok) {
     const int what = after_ask;
@@ -418,27 +397,28 @@ static void on_save_name(int ok) {
     if (!ok) return;
     char to[EASYUI_PATH_MAX];
     strlcpy_safe(to, easyui.pickedpath(), sizeof to);
-    if (!find_ends_with(to, ".img") && strlen(to) + 5 < sizeof to) strcpy(to + strlen(to), ".img");
-    if (!write_file(to)) {
-        easyui.alert(EASYUI_ALERT_ERROR, "The picture was not saved", "The folder can't be written to, or the disk is full.");
-        return;
-    }
+    if (!find_ends_with_any(to, CAN_SAVE) && strlen(to) + 5 < sizeof to) strcpy(to + strlen(to), ".png");
+    if (!write_file(to)) return;
     strlcpy_safe(path, to, sizeof path);
     changed = 0;
     show_title();
     act(what);
 }
 
-static void save_as(int v) { (void)v; easyui.savefile("Save picture", find_user_folder("Pictures"), path[0] ? strrchr(path, '/') + 1 : "picture.img", on_save_name); }
+static void save_as(int v) {
+    (void)v;
+    char name[EASYUI_PATH_MAX];
+    strlcpy_safe(name, path[0] ? strrchr(path, '/') + 1 : "picture.png", sizeof name);
+    char* dot = strrchr(name, '.');         /* cat.jpg was opened: keep the drawing as cat.png */
+    if (dot && !find_ends_with_any(name, CAN_SAVE) && dot - name + 5 < (long)sizeof name) strcpy(dot, ".png");
+    easyui.savefile("Save picture", find_user_folder("Pictures"), name, on_save_name);
+}
 
 static void save(int v) {
-    if (!path[0]) { save_as(v); return; }
+    if (!path[0] || !find_ends_with_any(path, CAN_SAVE)) { save_as(v); return; }
     const int what = after_ask;
     after_ask = 0;
-    if (!write_file(path)) {
-        easyui.alert(EASYUI_ALERT_ERROR, "The picture was not saved", "The folder can't be written to, or the disk is full.");
-        return;
-    }
+    if (!write_file(path)) return;
     changed = 0;
     show_title();
     act(what);
@@ -448,7 +428,7 @@ static void on_open(int ok) { if (ok) open_file(easyui.pickedpath()); }
 
 static void act(int what) {
     if (what == 1 && new_picture(PAPER_W, PAPER_H)) { show_title(); update_tools(); }
-    if (what == 2) easyui.pickfile("Open a picture", find_user_folder("Pictures"), "img", on_open);
+    if (what == 2) easyui.pickfile("Open a picture", find_user_folder("Pictures"), "png;jpg;jpeg;gif;bmp;img", on_open);
     if (what == 3) easyui.quit();
 }
 

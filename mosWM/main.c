@@ -51,6 +51,7 @@ static uint64_t mos_window_get_icon(uint32_t id, uint32_t* pixels) {
 #define MOSDESK_PLAYER_PATH "0:/programs/mos_player.run"
 #define MOSDESK_VIDEO_PATH "0:/programs/mos_video.run"
 #define MOSDESK_PHOTOS_PATH "0:/programs/mos_photos.run"
+#define MOSDESK_ARCHIVES_PATH "0:/programs/mos_archives.run"
 #define MOSDESK_CODE_PATH "0:/programs/mos_code.run"
 #define MOSDESK_TASKS_PATH "0:/programs/mos_tasks.run"
 #define MOSDESK_TERMINAL_PATH "0:/programs/mos_terminal.run"
@@ -232,6 +233,7 @@ typedef enum {
     MENU_ACTION_RESTART,
     MENU_ACTION_CUT,
     MENU_ACTION_OPEN_CODE,
+    MENU_ACTION_COMPRESS,
     MENU_ACTION_TERMINAL_HERE,
     MENU_ACTION_TOGGLE_HIDDEN,
     MENU_ACTION_WINDOW,          /* and up: a window behind the panel's "+N" */
@@ -2110,7 +2112,8 @@ static moswm_file_icon_t icon_for_entry(uint32_t type, const char* name) {
     } known[] = {
         {".run", MOSWM_ICON_APP}, {".qoi", MOSWM_ICON_IMAGE},
         {".bmp", MOSWM_ICON_IMAGE}, {".png", MOSWM_ICON_IMAGE},
-        {".jpg", MOSWM_ICON_IMAGE}, {".ico", MOSWM_ICON_IMAGE},
+        {".jpg", MOSWM_ICON_IMAGE}, {".jpeg", MOSWM_ICON_IMAGE},
+        {".gif", MOSWM_ICON_IMAGE}, {".ico", MOSWM_ICON_IMAGE},
         {".thm", MOSWM_ICON_IMAGE}, {".wav", MOSWM_ICON_AUDIO},
         {".mp3", MOSWM_ICON_AUDIO}, {".adi", MOSWM_ICON_AUDIO}, {".mp4", MOSWM_ICON_VIDEO},
         {".vid", MOSWM_ICON_VIDEO}, {".img", MOSWM_ICON_IMAGE},
@@ -2119,6 +2122,7 @@ static moswm_file_icon_t icon_for_entry(uint32_t type, const char* name) {
         {".ttf", MOSWM_ICON_TEXT}, {".font", MOSWM_ICON_TEXT},
         {".pdf", MOSWM_ICON_PDF}, {".mpkg", MOSWM_ICON_ARCHIVE},
         {".pkg", MOSWM_ICON_ARCHIVE}, {".zip", MOSWM_ICON_ARCHIVE},
+        {".tar", MOSWM_ICON_ARCHIVE}, {".gz", MOSWM_ICON_ARCHIVE}, {".tgz", MOSWM_ICON_ARCHIVE},
         {".slib", MOSWM_ICON_ARCHIVE}, {".c", MOSWM_ICON_CODE},
         {".h", MOSWM_ICON_CODE}, {".sh", MOSWM_ICON_TERMINAL},
         {".py", MOSWM_ICON_CODE}, {".cpp", MOSWM_ICON_CODE},
@@ -3438,6 +3442,21 @@ static void open_note(bool in_files, const char* message, bool is_error) {
     }
 }
 
+/* Whether `name` ends in one of a list's extensions. */
+static bool name_is_one_of(const char* name, const char* const* extensions, uint32_t count) {
+    for (uint32_t i = 0; i < count; i++)
+        if (name_has_extension(name, extensions[i])) return true;
+    return false;
+}
+static bool is_picture_name(const char* name) {
+    static const char* const kinds[] = {".img", ".png", ".jpg", ".jpeg", ".gif", ".bmp"};
+    return name_is_one_of(name, kinds, sizeof(kinds) / sizeof(kinds[0]));
+}
+static bool is_archive_name(const char* name) {
+    static const char* const kinds[] = {".zip", ".tar", ".tgz", ".gz"};
+    return name_is_one_of(name, kinds, sizeof(kinds) / sizeof(kinds[0]));
+}
+
 /* Opens a file or folder from Files or the desktop: folders in Files, .qoi
  * images as the wallpaper, programs by running them, .adi audio in the
  * bundled player and text files in the bundled editor. */
@@ -3468,7 +3487,7 @@ static void open_file(const char* path, bool executable, bool in_files) {
             open_note(in_files, "Unable to run this item", true);
         return;
     }
-    if (name_has_extension(name, ".vid") || name_has_extension(name, ".img")) {
+    if (name_has_extension(name, ".vid") || is_picture_name(name)) {
         bool video = name_has_extension(name, ".vid");
         const char* app = video ? MOSDESK_VIDEO_PATH : MOSDESK_PHOTOS_PATH;
         if (!fs_exists(app)) {
@@ -3481,6 +3500,10 @@ static void open_file(const char* path, bool executable, bool in_files) {
                 (uint64_t)(uintptr_t)arguments, 1u) < 0)
             open_note(in_files, video ? "Unable to open the video player"
                                       : "Unable to open the picture viewer", true);
+        return;
+    }
+    if (is_archive_name(name) && fs_exists(MOSDESK_ARCHIVES_PATH)) {
+        run_with_path(MOSDESK_ARCHIVES_PATH, path, "Archives");
         return;
     }
     if (name_has_extension(name, ".adi")) {
@@ -7027,6 +7050,10 @@ static void menu_show_for_item(click_action_t target, const char* path) {
         target == CLICK_ACTION_DESKTOP_FILE) {
         menu_add(MENU_ACTION_CUT, "Cut", MOSWM_ICON_PASTE, true, editable);
         menu_add(MENU_ACTION_COPY, "Copy", MOSWM_ICON_COPY, false, true);
+        if (target != CLICK_ACTION_APPLICATION && !is_archive_name(path) &&
+            fs_exists(MOSDESK_ARCHIVES_PATH))
+            menu_add(MENU_ACTION_COMPRESS, "Compress to ZIP", MOSWM_ICON_ARCHIVE, false,
+                     editable);
         menu_add(MENU_ACTION_COPY_TO, "Copy to...", MOSWM_ICON_COPY, false,
                  true);
         menu_add(MENU_ACTION_MOVE_TO, "Move to...", MOSWM_ICON_FOLDER, false,
@@ -7873,6 +7900,9 @@ static void run_menu_action(menu_action_t action) {
             break;
         case MENU_ACTION_OPEN_CODE:
             run_with_path(MOSDESK_CODE_PATH, menu_path, "Code");
+            break;
+        case MENU_ACTION_COMPRESS:         /* Archives packs what is no archive */
+            run_with_path(MOSDESK_ARCHIVES_PATH, menu_path, "Archives");
             break;
         case MENU_ACTION_TERMINAL_HERE:
             run_with_path(MOSDESK_TERMINAL_PATH, menu_path, "Terminal");

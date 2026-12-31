@@ -1,9 +1,10 @@
 /*
- * Photos - shows .img pictures (Minimal-OS's image format, see mosmedia.h).
+ * Photos - shows PNG, JPEG, GIF, BMP and Minimal-OS's own IMG pictures. The
+ * image library (0:/programs/libraries/image.slib) opens them.
  *
- *     run 0:/programs/mos_photos.run picture.img
+ *     run 0:/programs/mos_photos.run picture.png
  *
- * mosWM opens .img files with it. The picture fits the window (never
+ * mosWM opens pictures with it. The picture fits the window (never
  * enlarged past twice its size) until you zoom with the wheel, + and -;
  * then drag it around. 0 fits it again. Transparent parts show a
  * checkerboard. Left / Right (or the arrows at the sides) go to the
@@ -12,7 +13,7 @@
  * it finds.
  */
 #include "easyui.h"
-#include "mosmedia.h"
+#include <slib/image.h>
 #include "find_files.h"
 #include "stdlib.h"
 #include "string.h"
@@ -20,15 +21,16 @@
 #define TOP EASYUI_TOOLBAR_HEIGHT
 #define BAR_H 34
 #define MAX_FILES 256
-#define MAX_FILE_SIZE (64u * 1024u * 1024u)
+#define KINDS ".png;.jpg;.jpeg;.gif;.bmp;.img"
 #define PATH_SIZE 256
 
 static char g_folder[PATH_SIZE];
 static char g_files[MAX_FILES][SYSCALL_DIRENT_NAME_SIZE];
 static int g_count, g_current = -1;
-static uint32_t* g_pixels;
-static mimg_info_t g_info;
-static char g_note[96];
+static image_t* g_image;
+static uint32_t* g_pixels;          /* the image's, or NULL */
+static struct { uint32_t width, height; } g_info;
+static char g_note[160];
 static int canvas, start_page, t_prev, t_next, t_in, t_out, t_fit;
 static uint32_t g_zoom;             /* 1024 = real size, 0 = fit the window */
 static int g_pan_x, g_pan_y;        /* how far it was dragged from the middle */
@@ -45,7 +47,8 @@ static int name_before(const char* a, const char* b) {
 }
 
 static void load(int index) {
-    free(g_pixels);
+    if (g_image) image_free(g_image);
+    g_image = NULL;
     g_pixels = NULL;
     g_note[0] = '\0';
     g_zoom = 0; g_pan_x = g_pan_y = 0;
@@ -54,34 +57,12 @@ static void load(int index) {
     char path[PATH_SIZE];
     find_join(path, g_folder, g_files[index]);
     easyui.settitle(g_files[index]);
-    long fd = mos_open(path, SYS_O_RDONLY);
-    long size = fd >= 0 ? mos_size(fd) : -1;
-    if (fd < 0 || size <= 0 || (unsigned long)size > MAX_FILE_SIZE) {
-        if (fd >= 0) mos_close(fd);
-        strcpy(g_note, size > 0 ? "This picture is too large" : "The picture could not be opened");
-        return;
-    }
-    uint8_t* data = (uint8_t*)malloc((size_t)size);
-    long got = 0;
-    while (data && got < size) {
-        long n = mos_read(fd, data + got, (size_t)(size - got));
-        if (n <= 0) break;
-        got += n;
-    }
-    mos_close(fd);
-    if (!data || got != size || !mimg_info(data, (size_t)size, &g_info)) {
-        free(data);
-        strcpy(g_note, "This is not an .img picture, or it is damaged");
-        return;
-    }
-    g_pixels = (uint32_t*)malloc((size_t)g_info.width * g_info.height * 4u);
-    if (!g_pixels) strcpy(g_note, "Not enough memory for this picture");
-    else if (!mimg_decode(data, (size_t)size, g_pixels, g_info.width)) {
-        free(g_pixels);
-        g_pixels = NULL;
-        strcpy(g_note, "This picture is damaged");
-    }
-    free(data);
+    const char* why = mos_slib_error();
+    if (MOS_SLIB_READY(image)) g_image = image_load(path, &why);
+    if (!g_image) { strlcpy_safe(g_note, why, sizeof g_note); return; }
+    g_pixels = g_image->pixels;
+    g_info.width = (uint32_t)g_image->width;
+    g_info.height = (uint32_t)g_image->height;
 }
 
 static void show_state(void) {
@@ -109,7 +90,7 @@ static void open_path(const char* path) {
     long count = mos_syscall(SYS_LISTDIR, (long)(uintptr_t)g_folder, (long)(uintptr_t)entries, MAX_FILES);
     g_count = 0;
     for (long i = 0; i < count && i < MAX_FILES; i++) {
-        if (entries[i].type == SYSCALL_DIRENT_TYPE_DIR || !find_ends_with(entries[i].name, ".img")) continue;
+        if (entries[i].type == SYSCALL_DIRENT_TYPE_DIR || !find_ends_with_any(entries[i].name, KINDS)) continue;
         /* Sorted by name. */
         int at = g_count++;
         while (at > 0 && name_before(entries[i].name, g_files[at - 1])) {
@@ -281,7 +262,7 @@ static void do_fit(int v) { (void)v; g_zoom = 0; g_pan_x = g_pan_y = 0; show_sta
 static void on_opened(int ok) { if (ok) open_path(easyui.pickedpath()); }
 static void do_open(int v) {
     (void)v;
-    easyui.pickfile("Open a picture", g_folder[0] ? g_folder : find_user_folder("Pictures"), "img", on_opened);
+    easyui.pickfile("Open a picture", g_folder[0] ? g_folder : find_user_folder("Pictures"), "png;jpg;jpeg;gif;bmp;img", on_opened);
 }
 static void on_found(int i) { open_path(easyui.getitem(start_page, i)); }
 
@@ -355,10 +336,10 @@ int main(int argc, char** argv) {
     t_in = easyui.addtool(bar, EASYUI_ICON_ZOOMIN, "", do_in);
     t_fit = easyui.addtool(bar, EASYUI_ICON_FIT, "Fit", do_fit);
     start_page = easyui.createstartpage(EASYUI_ICON_IMAGE, "Open a picture",
-        "Photos shows .img pictures. Make one in Paint, or pick one of yours.", "Open picture");
+        "Photos shows PNG, JPEG, GIF, BMP and IMG pictures.", "Open picture");
     easyui.recallfunc(start_page, ONCLICK, do_open);
     easyui.recallfunc(start_page, ONCHANGE, on_found);
-    if (g_current < 0) find_files(start_page, ".img");
+    if (g_current < 0) find_files(start_page, KINDS);
     canvas = easyui.createcanvas(0, TOP, w, h - TOP);
     easyui.setanchor(canvas, EASYUI_ANCHOR_LEFT | EASYUI_ANCHOR_RIGHT |
                              EASYUI_ANCHOR_TOP | EASYUI_ANCHOR_BOTTOM);
