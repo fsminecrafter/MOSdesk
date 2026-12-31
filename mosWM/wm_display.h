@@ -419,7 +419,10 @@ static bool display_reopen(bool back) {
 typedef enum {
     DISPLAY_ASK_KEEP,       /* tried out now: goes back by itself */
     DISPLAY_ASK_KEEP_BOOT,  /* tried out by this start */
-    DISPLAY_ASK_RESTART     /* saved for the next start */
+    DISPLAY_ASK_RESTART,    /* saved for the next start */
+    DISPLAY_ASK_DRIVER      /* the graphics card's own driver, used for the
+                               first time: without a yes the kernel restarts
+                               the PC */
 } display_question_t;
 
 static display_question_t display_question;
@@ -454,6 +457,8 @@ static void display_ask(display_question_t question) {
     if (question == DISPLAY_ASK_RESTART) {
         display_mode_text(text, sizeof(text), "The next start uses ",
                           &display_new);
+    } else if (question == DISPLAY_ASK_DRIVER) {
+        strcpy(text, "The graphics card's own display driver is on.");
     } else {
         syscall_display_info_t info;
         display_mode_t now = display_new;
@@ -470,7 +475,7 @@ static void display_ask(display_question_t question) {
     }
     if (dialog_kind != DIALOG_NONE) close_dialog();
     open_dialog(DIALOG_DISPLAY, text,
-        question == DISPLAY_ASK_KEEP ? ""
+        question == DISPLAY_ASK_KEEP || question == DISPLAY_ASK_DRIVER ? ""
         : question == DISPLAY_ASK_KEEP_BOOT
             ? "Otherwise the next start uses the screen's own."
             : "That start asks whether to keep it.");
@@ -512,6 +517,12 @@ static void display_answer(bool yes) {
     dialog_kind = DIALOG_NONE;
     if (display_question == DISPLAY_ASK_RESTART) {
         if (yes) run_menu_action(MENU_ACTION_RESTART);
+        return;
+    }
+    /* Whoever says yes sees a picture. Nothing happens without a trial. */
+    if (yes) mos_display_set(0, 0, 0, SYS_DISPLAY_SET_DRIVER);
+    if (display_question == DISPLAY_ASK_DRIVER) {
+        if (!yes) run_menu_action(MENU_ACTION_RESTART);
     } else if (yes) {
         if (!display_save_mode())
             open_note(false, "The resolution could not be saved.", true);
@@ -530,6 +541,7 @@ static void draw_display_question(void) {
     wm_icon(x + 22, y + 18, MOSWM_ICON_DESKTOP, 28u);
     bool restart = display_question == DISPLAY_ASK_RESTART;
     wm_text(x + 62, y + 24, restart ? "Restart now?"
+        : display_question == DISPLAY_ASK_DRIVER ? "Keep this driver?"
                                     : "Keep this setting?",
             0xFF273640u, 0, 2);
     wm_text(x + 24, y + 68, dialog_path, 0xFF34434Cu, 0, 1);
@@ -537,7 +549,10 @@ static void draw_display_question(void) {
     int32_t button_y = y + height - 52;
     int32_t confirm_x = x + width - 24 - 112;
     draw_dialog_button(confirm_x - 110, button_y, 100, 34,
-                       restart ? "Later" : "Go back", false, false, false);
+                       restart ? "Later"
+                       : display_question == DISPLAY_ASK_DRIVER ? "Restart"
+                                                                : "Go back",
+                       false, false, false);
     draw_dialog_button(confirm_x, button_y, 112, 34,
                        restart ? "Restart" : "Keep", true, false, false);
 }
@@ -598,6 +613,13 @@ static void display_request(uint32_t which, const display_mode_t* mode) {
         display_ask(DISPLAY_ASK_KEEP);
 }
 
+static void display_count_down(const char* before, uint64_t left_ms) {
+    strcpy(dialog_text, before);
+    net_append_uint(dialog_text, sizeof(dialog_text),
+                    (uint32_t)((left_ms + 999u) / 1000u));
+    net_append(dialog_text, sizeof(dialog_text), " s.");
+}
+
 /* Once a frame. `poll` is true about twice a second. */
 static void display_tick(bool poll) {
     static bool start_checked;
@@ -609,15 +631,27 @@ static void display_tick(bool poll) {
             display_answer(false);
             return;
         }
-        strcpy(dialog_text, "It goes back by itself in ");
-        net_append_uint(dialog_text, sizeof(dialog_text),
-                        (uint32_t)((display_until - now + 999u) / 1000u));
-        net_append(dialog_text, sizeof(dialog_text), " s.");
+        display_count_down("It goes back by itself in ", display_until - now);
     }
     if (!poll) return;
     if (display_wish() != display_setup ||
         mos_display_changes() != display_changes)
         display_reopen(false);
+    syscall_display_info_t first;
+    if (auth_state == AUTH_NONE &&
+        mos_display_info(0, &first) == SYS_SUCCESS) {
+        const bool trial = (first.flags & SYS_DISPLAY_DRIVER_TRIAL) != 0;
+        const bool asked = dialog_kind == DIALOG_DISPLAY &&
+                           display_question == DISPLAY_ASK_DRIVER;
+        if (trial && dialog_kind == DIALOG_NONE)
+            display_ask(DISPLAY_ASK_DRIVER);
+        if (trial && dialog_kind == DIALOG_DISPLAY &&
+            display_question == DISPLAY_ASK_DRIVER)
+            display_count_down("Without an answer the PC restarts without it "
+                               "in ", first.trial_ms);
+        else if (asked && !trial)
+            close_dialog();                 /* answered in the terminal */
+    }
     if (auth_state != AUTH_NONE || dialog_kind != DIALOG_NONE) return;
     if (!start_checked) {
         start_checked = true;
