@@ -83,6 +83,7 @@ installed into `0:/programs` with a `mos_` prefix:
 
 | Source | Built as | What it is |
 | --- | --- | --- |
+| `mosdesk/apps/archives.c` | `0:/programs/mos_archives.run` | Archives: looks into zip, tar, tar.gz and gz files, unpacks them, and makes zip files ("Compress to ZIP" in the menu of a file or folder) |
 | `mosdesk/apps/calc.c` | `0:/programs/mos_calc.run` | Calculator (easyui): whole calculations like `1+3+5/4` with the usual order of operations; make the window bigger for scientific keys (trig, logs, powers, roots, factorials) |
 | `mosdesk/apps/clock.c` | `0:/programs/mos_clock.run` | Clock with the date, and a stopwatch |
 | `mosdesk/apps/code/` | `0:/programs/mos_code.run` | Code editor (easyui), a small VS Code: tabs, folder sidebar, syntax colours (C/C++, Python, shell, Lua, JavaScript/JSON, Markdown, Makefile), find/replace, auto-indent, undo. F5 builds and runs C and C++ with the compiler in `0:/gcc`, the output is in a panel and errors are shown in the text; run as `mos_code.run [file-or-folder ...]`; uses the bundled JetBrains Mono font ([screenshot](docs/screenshots/code.png)) |
@@ -90,7 +91,8 @@ installed into `0:/programs` with a `mos_` prefix:
 | `mosdesk/apps/edit.c` | `0:/programs/mos_edit.run` | Text editor with file dialogs, find and replace, undo; asks before it drops your changes |
 | `mosdesk/apps/golf.c` | `0:/programs/mos_golf.run` | Mini golf |
 | `mosdesk/apps/installer.c` | `0:/programs/mos_installer.run` | Installs Minimal-OS on a disk (easyui) |
-| `mosdesk/apps/paint.c` | `0:/programs/mos_paint.run` | Paint: brushes, colours, fill, undo; opens and saves pictures |
+| `mosdesk/apps/paint.c` | `0:/programs/mos_paint.run` | Paint: brushes, colours, fill, undo; opens PNG, JPEG, GIF, BMP and IMG, saves PNG, BMP and IMG |
+| `mosdesk/apps/photos.c` | `0:/programs/mos_photos.run` | Photos: shows PNG, JPEG, GIF, BMP and IMG pictures and the others in their folder |
 | `mosdesk/apps/snake.c` | `0:/programs/mos_snake.run` | Snake (arrow keys, Space starts and pauses), keeps the best score |
 
 To add an app, drop `<name>.c` (or a `<name>/` folder with a `main.c`) into
@@ -260,7 +262,7 @@ After a successful build, the following files are produced in `mosdesk/dist/`:
   `programs/`
 - `mosdesk/` — unpacked package directory used to assemble the final package
 
-The `.slib` bundles are distribution artifacts for Minimal-OS. The runtime does not currently load shared libraries dynamically at runtime; instead, they are used as packaged SDK deliverables and metadata for other programs.
+MOSdesk links the two text renderers into its programs; the `.slib` files are for other programs, which load them with the SDK's [`slib.h`](https://github.com/fsminecrafter/Minimal-OS-SDK/blob/main/docs/libraries.md).
 
 ## Smooth text
 

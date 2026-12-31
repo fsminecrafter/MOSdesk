@@ -119,6 +119,13 @@ def glyph_paint(d):
         d.ellipse([u(x - 1.8), u(y - 1.8), u(x + 1.8), u(y + 1.8)], fill=c + (255,))
 
 
+def glyph_archives(d):
+    rrect(d, (7, 7, 25, 12.5), 1.6, fill=WHITE)
+    d.polygon([(u(8.3), u(13.7)), (u(23.7), u(13.7)), (u(23.7), u(23)), (u(8.3), u(23))], fill=WHITE)
+    rrect(d, (8.3, 20, 23.7, 25), 1.6, fill=WHITE)
+    rrect(d, (13, 15.6, 19, 18.4), 1.2, fill=(190, 125, 30, 255))
+
+
 def glyph_photos(d):
     rrect(d, (6, 8, 26, 24), 2, fill=WHITE)
     green = (40, 160, 90, 255)
@@ -174,6 +181,7 @@ ICONS = {
     "clock": ((110, 120, 250), (70, 70, 200), glyph_clock),
     "paint": ((250, 110, 170), (210, 60, 130), glyph_paint),
     "photos": ((80, 210, 140), (30, 150, 100), glyph_photos),
+    "archives": ((245, 185, 70), (205, 130, 30), glyph_archives),
     "player": ((255, 100, 110), (215, 50, 70), glyph_player),
     "video": ((255, 130, 80), (220, 70, 40), glyph_video),
     "snake": ((100, 210, 110), (40, 140, 60), glyph_snake),
