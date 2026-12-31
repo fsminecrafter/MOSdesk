@@ -72,7 +72,7 @@ static uint64_t mos_window_get_icon(uint32_t id, uint32_t* pixels) {
 #define MAX_DESKTOP_FILES 32u
 #define DESKTOP_APP_PATH_SIZE 192u
 #define DESKTOP_APP_NAME_SIZE 48u
-#define DESKTOP_DIR_ENTRIES 128u
+#define DESKTOP_DIR_ENTRIES 1024u     /* the most a folder holds */
 #define BROWSER_MAX_ENTRIES 512u
 #define BROWSER_PATH_SIZE 192u
 #define BROWSER_ROW_HEIGHT 28u
