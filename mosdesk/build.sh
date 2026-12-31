@@ -37,7 +37,8 @@ cp "$SCRIPT_DIR/main.c" "$SCRIPT_DIR/display_page.h" "$SCRIPT_DIR/settings.h" "$
     "$BUILD_SOURCE/mosdesk/"
 cp -R "$SCRIPT_DIR/libraries" "$BUILD_SOURCE/mosdesk/libraries"
 cp "$PROJECT_ROOT/mosWM/file_icons.h" \
-    "$PROJECT_ROOT/mosWM/file_icon_data.h" "$BUILD_SOURCE/mosWM/"
+    "$PROJECT_ROOT/mosWM/file_icon_data.h" \
+    "$PROJECT_ROOT/mosWM/wm_screens.h" "$BUILD_SOURCE/mosWM/"
 ln -s "$SDK_ROOT/libraries" \
     "$BUILD_SOURCE/Minimal-OS-SDK/libraries"
 "$SDK_BUILD" --output "$DIST/mosdesk.run" "$BUILD_SOURCE/mosdesk"

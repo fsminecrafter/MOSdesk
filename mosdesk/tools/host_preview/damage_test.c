@@ -61,11 +61,23 @@ int main(int argc, char** argv) {
     bool twice = getenv("SCALE") != NULL, many = getenv("MANY") != NULL;
     harness_w = twice ? 2048 : 1024;
     harness_h = twice ? 1536 : 768;
-    size_t bytes = (size_t)harness_w * harness_h * 4u;
     load_desktop_settings();
     desktop_settings.display_scale = twice ? MOSDESK_SCALE_200
                                            : MOSDESK_SCALE_100;
-    if (!display_open() || display.width != 1024u) return 1;
+    /* SCREENS=1: three of them, the main one in the middle and at 200 %. */
+    bool screens_test = getenv("SCREENS") != NULL;
+    if (screens_test) {
+        harness_display_count = 3;
+        harness_displays[1] = (harness_display_t){.name = "Big", .width = 2048, .height = 2160};
+        harness_displays[2] = (harness_display_t){.name = "Small", .width = 800, .height = 600};
+        desktop_settings.display_scale = MOSDESK_SCALE_AUTO;
+        desktop_settings.display_main = 1;
+        mosdesk_display_claim(&desktop_settings, 0, "QEMU Monitor")->place = MOSDESK_PLACE_LEFT;
+        mosdesk_display_claim(&desktop_settings, 2, "Small")->place = MOSDESK_PLACE_BELOW;
+    }
+    if (!display_open() || display.width != (screens_test ? 2048u : 1024u)) return 1;
+    if (screens_test && (screen_count != 3u || desk.left != 1024 || display.height != 1680u)) return 1;
+    size_t bytes = (size_t)harness_w * harness_h * 4u;
     /* "nolayer" as the third argument runs without the cached desktop. */
     if (argc > 3) {
         wm_free(desktop_layer);
@@ -142,8 +154,9 @@ int main(int argc, char** argv) {
         } else if (action == 8u) {
             what = "pointer";
             cursor_x = (int32_t)rng(display.width);
-            cursor_y = rng(2u) ? (int32_t)(display.height - 1u - rng(48u))
+            cursor_y = rng(2u) ? (int32_t)(desk.bottom - 1 - (int32_t)rng(48u))
                                : (int32_t)rng(display.height);
+            screens_keep(&cursor_x, &cursor_y);
         } else if (action == 9u) {
             what = "icon hover";
             hover_desktop_icon = rng(desktop_app_count + 3u);

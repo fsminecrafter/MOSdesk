@@ -13,7 +13,7 @@ static uint32_t switcher_at;
 
 static void switcher_grid(int32_t* x, int32_t* y, int32_t* width,
                           int32_t* height, int32_t* columns) {
-    int32_t most = ((int32_t)display.width - 48 - 2 * SWITCHER_PAD) /
+    int32_t most = (desk_width() - 48 - 2 * SWITCHER_PAD) /
                    SWITCHER_TILE;
     int32_t count = switcher_count ? (int32_t)switcher_count : 1;
     *columns = count < most ? count : most;
@@ -21,8 +21,8 @@ static void switcher_grid(int32_t* x, int32_t* y, int32_t* width,
     *width = *columns * SWITCHER_TILE + 2 * SWITCHER_PAD;
     if (*width < 280) *width = 280;
     *height = rows * SWITCHER_TILE + 2 * SWITCHER_PAD + SWITCHER_TITLE;
-    *x = ((int32_t)display.width - *width) / 2;
-    *y = ((int32_t)display.height - *height) / 2;
+    *x = (desk.left + desk.right - *width) / 2;
+    *y = (desk.top + desk.bottom - *height) / 2;
 }
 
 static void switcher_tile(uint32_t index, int32_t* tile_x, int32_t* tile_y) {

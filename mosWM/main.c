@@ -11,6 +11,7 @@
 #include "wm_text.h"
 #include "wm_panel_icons.h"
 #include "wm_taskbar.h"
+#include "wm_screens.h"
 #include "net.h"
 
 /* SYS_POWER, as in the kernel's x86_64/syscall.h (an older SDK copy may
@@ -266,16 +267,28 @@ typedef struct {
     uint32_t pixels[CURSOR_MAX_SIZE * CURSOR_MAX_SIZE];
 } cached_cursor_t;
 
-typedef struct {
-    int32_t left, top, right, bottom;
-} rect_t;
-
-static syscall_graphics_info_t display;
+static syscall_graphics_info_t display;     /* the desktop: all screens */
 static uint32_t* canvas;
 /* While render() repaints just the damaged part of the scene, everything
  * that draws into the canvas is confined to this rectangle. All zero (the
  * usual state) means no clipping. */
 static rect_t clip;
+
+/* The main screen (wm_screens.h) and the taskbar on it. */
+static int32_t desk_width(void) { return desk.right - desk.left; }
+static int32_t desk_height(void) { return desk.bottom - desk.top; }
+static int32_t panel_top(void) {
+    return desk.bottom - (int32_t)TASKBAR_HEIGHT;
+}
+static bool on_panel(int32_t x, int32_t y) {
+    return rect_has(&desk, x, y) && y >= panel_top();
+}
+/* The part of a screen that windows may fill. */
+static rect_t work_area(const screen_t* screen) {
+    rect_t area = screen->area;
+    if (screen == &screens[0]) area.bottom = panel_top();
+    return area;
+}
 static cached_window_t cache[MAX_WINDOWS];
 static desktop_app_t desktop_apps[MAX_DESKTOP_APPS];
 static uint32_t desktop_app_count;
@@ -2514,13 +2527,14 @@ static void browser_open(const char* path) {
     browser_refresh_directory();
     browser_find_places();
     if (!browser_window_id) {
-        uint32_t width = display.width > 860u ? 820u : display.width - 36u;
-        uint32_t height = display.height > TASKBAR_HEIGHT + 580u
-            ? 540u : display.height - TASKBAR_HEIGHT - 36u;
-        if (width < 240u) width = display.width - 36u;
+        uint32_t desk_w = (uint32_t)desk_width();
+        uint32_t desk_h = (uint32_t)(panel_top() - desk.top);
+        uint32_t width = desk_w > 860u ? 820u : desk_w - 36u;
+        uint32_t height = desk_h > 580u ? 540u : desk_h - 36u;
+        if (width < 240u) width = desk_w - 36u;
         if (height < 96u) height = 96u;
-        uint32_t x = (display.width - width) / 2u;
-        uint32_t y = (display.height - TASKBAR_HEIGHT - height) / 2u;
+        uint32_t x = (uint32_t)desk.left + (desk_w - width) / 2u;
+        uint32_t y = (uint32_t)desk.top + (desk_h - height) / 2u;
         browser_window_id = mos_window_create(0, x, y, width, height,
                                                "Files");
         if (!browser_window_id) {
@@ -4092,9 +4106,9 @@ static uint32_t lerp_channel(uint32_t from, uint32_t to, uint32_t t) {
     return (from * (255u - t) + to * t) / 255u;
 }
 
-static void paint_image_wallpaper(uint32_t* target) {
-    uint32_t screen_width = display.width;
-    uint32_t screen_height = display.height;
+/* `target` is where the screen begins in a surface of display.width. */
+static void paint_image_wallpaper(uint32_t* target, uint32_t screen_width,
+                                  uint32_t screen_height) {
     uint32_t rotation = wallpaper_rotation % 4u;
     uint32_t rotated_width = rotation & 1u
         ? wallpaper_source_height : wallpaper_source_width;
@@ -4119,9 +4133,9 @@ static void paint_image_wallpaper(uint32_t* target) {
     }
     int32_t offset_x = ((int32_t)screen_width - output_width) / 2;
     int32_t offset_y = ((int32_t)screen_height - output_height) / 2;
-    size_t screen_pixels = (size_t)screen_width * screen_height;
-    for (size_t i = 0; i < screen_pixels; i++) target[i] = 0xFF11191Eu;
     for (int32_t y = 0; y < (int32_t)screen_height; y++) {
+        for (uint32_t x = 0; x < screen_width; x++)
+            target[(size_t)y * display.width + x] = 0xFF11191Eu;
         int32_t mapped_y = y - offset_y;
         if (mapped_y < 0 || mapped_y >= output_height) continue;
         uint32_t rotated_y = (uint32_t)((uint64_t)mapped_y *
@@ -4145,7 +4159,7 @@ static void paint_image_wallpaper(uint32_t* target) {
                 source_x = rotated_x;
                 source_y = rotated_y;
             }
-            target[(size_t)y * screen_width + (uint32_t)x] =
+            target[(size_t)y * display.width + (uint32_t)x] =
                 wallpaper_source[(size_t)source_y * wallpaper_source_width +
                                  source_x];
         }
@@ -4209,16 +4223,13 @@ static void draw_logo_mask(uint8_t* mask, int32_t mw, int32_t mh,
 #undef LX
 }
 
-static void paint_wallpaper(uint32_t* target) {
-    uint32_t* saved = canvas;
-    rect_t saved_clip = clip;
-    clip = (rect_t){0};
-    canvas = target;
-    uint32_t w = display.width, h = display.height;
+static void paint_screen_wallpaper(uint32_t* target, const rect_t* area) {
+    uint32_t* corner = target + (size_t)area->top * display.width +
+                       (uint32_t)area->left;
+    uint32_t w = (uint32_t)(area->right - area->left);
+    uint32_t h = (uint32_t)(area->bottom - area->top);
     if (wallpaper_source) {
-        paint_image_wallpaper(target);
-        canvas = saved;
-        clip = saved_clip;
+        paint_image_wallpaper(corner, w, h);
         return;
     }
     static const uint8_t colors[6][6] = {
@@ -4258,7 +4269,7 @@ static void paint_wallpaper(uint32_t* target) {
             if (red > 255u) red = 255u;
             if (green > 255u) green = 255u;
             if (blue > 255u) blue = 255u;
-            target[(size_t)y * w + x] =
+            corner[(size_t)y * display.width + x] =
                 0xFF000000u | red << 16 | green << 8 | blue;
         }
     }
@@ -4275,8 +4286,8 @@ static void paint_wallpaper(uint32_t* target) {
     if (mask) {
         memset(mask, 0, (size_t)mw * (size_t)mh);
         draw_logo_mask(mask, mw, mh, pad, scale_num, scale_den, half16);
-        int32_t ox = (int32_t)(w * 74u / 100u) - mw / 2;
-        int32_t oy = (int32_t)(h * 47u / 100u) - mh / 2;
+        int32_t ox = area->left + (int32_t)(w * 74u / 100u) - mw / 2;
+        int32_t oy = area->top + (int32_t)(h * 47u / 100u) - mh / 2;
         for (int32_t y = 0; y < mh; y++) {
             for (int32_t x = 0; x < mw; x++) {
                 uint32_t cover = mask[(size_t)y * (uint32_t)mw + (uint32_t)x];
@@ -4286,6 +4297,20 @@ static void paint_wallpaper(uint32_t* target) {
             }
         }
         wm_free(mask);
+    }
+}
+
+/* Every screen shows the whole picture. */
+static void paint_wallpaper(uint32_t* target) {
+    uint32_t* saved = canvas;
+    rect_t saved_clip = clip;
+    canvas = target;
+    if (screen_count > 1u)
+        for (size_t i = 0; i < (size_t)display.width * display.height; i++)
+            target[i] = 0xFF000000u;
+    for (uint32_t i = 0; i < screen_count; i++) {
+        clip = screens[i].area;
+        paint_screen_wallpaper(target, &screens[i].area);
     }
     canvas = saved;
     clip = saved_clip;
@@ -4321,6 +4346,7 @@ static uint64_t desktop_signature(void) {
     hash = hash_u64(hash, wallpaper_generation);
     hash = hash_u64(hash, desktop_apps_generation);
     hash = hash_u64(hash, ((uint64_t)display.width << 32) | display.height);
+    hash = hash_bytes(hash, &desk, sizeof(desk));
     /* Without a desktop layer the icons are drawn straight into the scene,
      * hover highlight included. */
     if (!desktop_layer) hash = hash_u64(hash, hover_desktop_icon);
@@ -4422,32 +4448,31 @@ static void desktop_icon_position(uint32_t index, int32_t* x, int32_t* y) {
     if (index < MOSDESK_DESKTOP_ICON_COUNT &&
         desktop_settings.desktop_icon_x[index] != UINT32_MAX &&
         desktop_settings.desktop_icon_y[index] != UINT32_MAX) {
-        uint32_t max_x = display.width > 84u ? display.width - 84u : 0u;
-        uint32_t work_height = display.height > TASKBAR_HEIGHT
-            ? display.height - TASKBAR_HEIGHT : 0u;
+        uint32_t max_x = desk_width() > 84 ? (uint32_t)desk_width() - 84u : 0u;
+        uint32_t work_height = (uint32_t)(panel_top() - desk.top);
         uint32_t max_y = work_height > 90u ? work_height - 90u : 0u;
         uint32_t saved_x = desktop_settings.desktop_icon_x[index];
         uint32_t saved_y = desktop_settings.desktop_icon_y[index];
-        *x = (int32_t)(saved_x > max_x ? max_x : saved_x);
-        *y = (int32_t)(saved_y > max_y ? max_y : saved_y);
+        *x = desk.left + (int32_t)(saved_x > max_x ? max_x : saved_x);
+        *y = desk.top + (int32_t)(saved_y > max_y ? max_y : saved_y);
         return;
     }
     if (index < 2u) {
-        *x = 24;
-        *y = 14 + (int32_t)index * 98;
+        *x = desk.left + 24;
+        *y = desk.top + 14 + (int32_t)index * 98;
         return;
     }
     index -= 2u;
-    uint32_t columns = display.width > 112u
-        ? (display.width - 112u) / 88u : 1u;
-    uint32_t rows = display.height > TASKBAR_HEIGHT + 24u
-        ? (display.height - TASKBAR_HEIGHT - 24u) / 98u : 1u;
+    uint32_t desk_w = (uint32_t)desk_width(), desk_h = (uint32_t)desk_height();
+    uint32_t columns = desk_w > 112u ? (desk_w - 112u) / 88u : 1u;
+    uint32_t rows = desk_h > TASKBAR_HEIGHT + 24u
+        ? (desk_h - TASKBAR_HEIGHT - 24u) / 98u : 1u;
     if (!columns) columns = 1u;
     if (!rows) rows = 1u;
     uint32_t column = index / rows;
     uint32_t row = index % rows;
-    *x = 112 + (int32_t)column * 88;
-    *y = 14 + (int32_t)row * 98;
+    *x = desk.left + 112 + (int32_t)column * 88;
+    *y = desk.top + 14 + (int32_t)row * 98;
 }
 
 /* Index of the desktop icon under a point (see desktop_icon_count). */
@@ -4818,6 +4843,15 @@ static void post_simple_event(uint32_t id, uint32_t type) {
         strcpy(status_message, "The program is not responding");
 }
 
+/* The screen a window belongs to: the one its middle is on, or the pointer
+ * while it is being dragged. */
+static const screen_t* window_screen(const syscall_window_info_t* info) {
+    if (dragging_id && dragging_id == info->id)
+        return screen_at(cursor_x, cursor_y);
+    return screen_at((int32_t)info->x + (int32_t)info->width / 2,
+                     (int32_t)info->y + (int32_t)info->height / 2);
+}
+
 static bool set_window_mode(const syscall_window_info_t* info,
                             cached_window_t* entry, uint32_t mode) {
     if (!info || !entry) return false;
@@ -4838,15 +4872,19 @@ static bool set_window_mode(const syscall_window_info_t* info,
     if (previous_mode == MODE_MINIMIZED && mode != MODE_MINIMIZED)
         start_restore_animation(entry);
 
-    if (mode == MODE_FULLSCREEN)
-        return mos_window_set_bounds(info->id, 0, 0, display.width,
-                                     display.height) == SYS_SUCCESS;
-    if (mode == MODE_MAXIMIZED) {
-        uint32_t work_height = display.height - TASKBAR_HEIGHT;
-        if (display.width <= 2u || work_height <= TITLE_HEIGHT + 2u)
-            return false;
-        return mos_window_set_bounds(info->id, 0, 0, display.width - 2u,
-                                     work_height - TITLE_HEIGHT - 2u) ==
+    if (mode == MODE_FULLSCREEN || mode == MODE_MAXIMIZED) {
+        const screen_t* screen = window_screen(info);
+        rect_t area = mode == MODE_FULLSCREEN ? screen->area
+                                              : work_area(screen);
+        uint32_t width = (uint32_t)(area.right - area.left);
+        uint32_t height = (uint32_t)(area.bottom - area.top);
+        if (mode == MODE_MAXIMIZED) {
+            if (width <= 2u || height <= TITLE_HEIGHT + 2u) return false;
+            width -= 2u;
+            height -= TITLE_HEIGHT + 2u;
+        }
+        return mos_window_set_bounds(info->id, (uint32_t)area.left,
+                                     (uint32_t)area.top, width, height) ==
                SYS_SUCCESS;
     }
     if (mode == MODE_NORMAL && previous_mode != MODE_NORMAL &&
@@ -4906,8 +4944,9 @@ static int32_t title_height_of(const syscall_window_info_t* info) {
     return borderless(info) ? 0 : (int32_t)TITLE_HEIGHT;
 }
 
-/* The focused window when it is full screen and nothing (menu, dialog)
- * is open over it: the taskbar is hidden and every click is its. */
+/* The window that fills the main screen when nothing (another window, a
+ * menu, a dialog) is over it: the taskbar is hidden and clicks there are
+ * its. It has the focus, or the focus is on another screen. */
 static const syscall_window_info_t* fullscreen_front(
         const syscall_window_info_t* windows, uint64_t count);
 
@@ -5707,10 +5746,10 @@ static void start_menu_bounds(int32_t* x, int32_t* y, int32_t* width,
             (int32_t)launcher_pinned * LAUNCHER_ROW + LAUNCHER_LIST_GAP +
             launcher_list_height + LAUNCHER_FOOT;
     *height = launcher_full_height;
-    *x = 12;
-    if (*height > (int32_t)display.height - (int32_t)TASKBAR_HEIGHT - 18)
-        *height = (int32_t)display.height - (int32_t)TASKBAR_HEIGHT - 18;
-    *y = (int32_t)display.height - (int32_t)TASKBAR_HEIGHT - 10 - *height;
+    *x = desk.left + 12;
+    if (*height > panel_top() - desk.top - 18)
+        *height = panel_top() - desk.top - 18;
+    *y = panel_top() - 10 - *height;
 }
 
 /* The scrolling part of the launcher, in screen coordinates. */
@@ -5958,8 +5997,8 @@ static void sound_restore(void) {
 }
 
 static void sound_icon_rect(int32_t* x, int32_t* y) {
-    *x = (int32_t)display.width - 124 - SOUND_ICON_WIDTH - 6;
-    *y = (int32_t)display.height - (int32_t)TASKBAR_HEIGHT + 4;
+    *x = desk.right - 124 - SOUND_ICON_WIDTH - 6;
+    *y = panel_top() + 4;
 }
 
 static bool sound_icon_hit(int32_t px, int32_t py) {
@@ -5976,8 +6015,8 @@ static void sound_menu_bounds(int32_t* x, int32_t* y, int32_t* width,
                               int32_t* height) {
     *width = SOUND_MENU_WIDTH;
     *height = 136 + (int32_t)sound_rows() * SOUND_ROW;
-    *x = (int32_t)display.width - *width - 8;
-    *y = (int32_t)display.height - (int32_t)TASKBAR_HEIGHT - *height - 8;
+    *x = desk.right - *width - 8;
+    *y = panel_top() - *height - 8;
 }
 
 static bool sound_menu_hit(int32_t px, int32_t py) {
@@ -6326,8 +6365,8 @@ static void net_menu_bounds(int32_t* x, int32_t* y, int32_t* width,
     *width = NET_MENU_WIDTH;
     *height = 52 + NET_SECTION_LABEL + NET_CARD + 12 + NET_SECTION_LABEL +
               net_wired_height() + 16;
-    *x = (int32_t)display.width - *width - 8;
-    *y = (int32_t)display.height - (int32_t)TASKBAR_HEIGHT - *height - 8;
+    *x = desk.right - *width - 8;
+    *y = panel_top() - *height - 8;
 }
 
 static bool net_menu_hit(int32_t px, int32_t py) {
@@ -6587,7 +6626,7 @@ static uint64_t net_signature(void) {
 static taskbar_layout_t taskbar_windows(uint64_t count) {
     int32_t x, y;
     net_icon_rect(&x, &y);
-    return taskbar_layout(60, x - 10, (uint32_t)count);
+    return taskbar_layout(desk.left + 60, x - 10, (uint32_t)count);
 }
 
 /* For a window whose program has no icon of its own. */
@@ -6622,8 +6661,8 @@ static rect_t taskbar_tip(const syscall_window_info_t* windows,
     int32_t width = (int32_t)moswm_text_width(taskbar_tip_text, 1u) + 20;
     int32_t left = taskbar_button_x(&layout, hover_taskbar - 1u) +
                    (taskbar_button_width(&layout) - width) / 2;
-    if (left < 4) left = 4;
-    int32_t bottom = (int32_t)display.height - (int32_t)TASKBAR_HEIGHT - 6;
+    if (left < desk.left + 4) left = desk.left + 4;
+    int32_t bottom = panel_top() - 6;
     return (rect_t){left, bottom - 28, left + width, bottom};
 }
 
@@ -6640,65 +6679,64 @@ static void draw_taskbar_tip(const syscall_window_info_t* windows,
 
 static void draw_taskbar(const syscall_window_info_t* windows,
                          uint64_t count) {
-    int32_t top = (int32_t)display.height - (int32_t)TASKBAR_HEIGHT;
-    int32_t width = (int32_t)display.width;
+    int32_t top = panel_top(), left = desk.left, width = desk_width();
     uint32_t accent = 0xFF000000u | (accent_color & 0x00FFFFFFu);
 
     bool aero = ui_style == MOSDESK_UI_STYLE_AERO;
     if (aero) {
         /* Glass panel: dark tinted glass, a bright top edge and a gloss on
          * its upper half. */
-        glass_rounded(0, top, width, (int32_t)TASKBAR_HEIGHT, 0u,
+        glass_rounded(left, top, width, (int32_t)TASKBAR_HEIGHT, 0u,
                       mix_color(accent, 0xFF000000u, 150u), 0xA0u, 0x30u,
                       (int32_t)TASKBAR_HEIGHT / 2, NULL);
-        fill_rect(0, top, width, 1, 0xA0FFFFFFu);
-        fill_rect(0, top + 1, width, 1, 0x40000000u);
+        fill_rect(left, top, width, 1, 0xA0FFFFFFu);
+        fill_rect(left, top + 1, width, 1, 0x40000000u);
         /* The start orb. */
         uint32_t lit = start_menu_open ? 255u
                                        : hover_amount(HOVER_KEY_TASKBAR);
         uint32_t orb = mix_color(accent, 0xFFFFFFFFu, lit * 60u / 255u);
-        fill_rounded_rect(3, top + 3, 42, 42, 21u, 0x70000000u);
+        fill_rounded_rect(left + 3, top + 3, 42, 42, 21u, 0x70000000u);
         for (int32_t ring = 0; ring < 19; ring++) {
             /* Darker at the rim, brighter towards the middle. */
             uint32_t shade = ring < 10
                 ? mix_color(orb, 0xFF000000u, (uint32_t)(150 - ring * 15))
                 : mix_color(orb, 0xFFFFFFFFu, (uint32_t)((ring - 10) * 9));
-            fill_rounded_rect(5 + ring, top + 5 + ring, 38 - 2 * ring,
+            fill_rounded_rect(left + 5 + ring, top + 5 + ring, 38 - 2 * ring,
                               38 - 2 * ring, (uint32_t)(19 - ring), shade);
         }
-        fill_gradient_rounded(9, top + 7, 30, 17, 9u, 0xB8FFFFFFu,
+        fill_gradient_rounded(left + 9, top + 7, 30, 17, 9u, 0xB8FFFFFFu,
                               0x20FFFFFFu);
-        stroke_rounded_rect(5, top + 5, 38, 38, 19u, 0xC0FFFFFFu);
-        stroke_rounded_rect(4, top + 4, 40, 40, 20u, 0x90001020u);
-        draw_mini_logo(12, top + 12, 0xFFFFFFFFu);
+        stroke_rounded_rect(left + 5, top + 5, 38, 38, 19u, 0xC0FFFFFFu);
+        stroke_rounded_rect(left + 4, top + 4, 40, 40, 20u, 0x90001020u);
+        draw_mini_logo(left + 12, top + 12, 0xFFFFFFFFu);
     } else if (liquid_style()) {
         /* A floating glass capsule; the start button is a lit bubble. */
-        fill_rounded_rect(4, top + 4, width - 8, (int32_t)TASKBAR_HEIGHT - 4,
+        fill_rounded_rect(left + 4, top + 4, width - 8, (int32_t)TASKBAR_HEIGHT - 4,
                           22u, 0x30000000u);
-        liquid_glass(6, top + 3, width - 12, (int32_t)TASKBAR_HEIGHT - 6, 21,
+        liquid_glass(left + 6, top + 3, width - 12, (int32_t)TASKBAR_HEIGHT - 6, 21,
                      0xFF14181Cu, 0x88u);
         uint32_t lit = start_menu_open ? 255u
                                        : hover_amount(HOVER_KEY_TASKBAR);
-        fill_rounded_rect(9, top + 6, 36, 36, 18u,
+        fill_rounded_rect(left + 9, top + 6, 36, 36, 18u,
                           hover_mix(0x22FFFFFFu,
                                     0xC0000000u | (accent & 0xFFFFFFu), lit));
-        stroke_rounded_rect(9, top + 6, 36, 36, 18u, 0x40FFFFFFu);
-        draw_mini_logo(15, top + 12, 0xFFF4F7FAu);
+        stroke_rounded_rect(left + 9, top + 6, 36, 36, 18u, 0x40FFFFFFu);
+        draw_mini_logo(left + 15, top + 12, 0xFFF4F7FAu);
     } else {
     /* Panel: dark, slightly translucent, with a faint highlight edge. */
-    fill_rect(0, top, width, (int32_t)TASKBAR_HEIGHT, 0xEC1B1E20u);
-    fill_rect(0, top, width, 1, 0x2CFFFFFFu);
+    fill_rect(left, top, width, (int32_t)TASKBAR_HEIGHT, 0xEC1B1E20u);
+    fill_rect(left, top, width, 1, 0x2CFFFFFFu);
 
     /* Application launcher button. */
     if (start_menu_open)
-        fill_rounded_rect(4, top + 4, 40, 40, 8,
+        fill_rounded_rect(left + 4, top + 4, 40, 40, 8,
                           0x66000000u | (accent & 0xFFFFFFu));
     else if (hover_amount(HOVER_KEY_TASKBAR))
-        fill_rounded_rect(4, top + 4, 40, 40, 8,
+        fill_rounded_rect(left + 4, top + 4, 40, 40, 8,
                           hover_alpha(0x26FFFFFFu,
                                       hover_amount(HOVER_KEY_TASKBAR)));
-    draw_mini_logo(12, top + 12, 0xFFEAF2F8u);
-    if (start_menu_open) fill_rect(8, top + 45, 32, 2, accent);
+    draw_mini_logo(left + 12, top + 12, 0xFFEAF2F8u);
+    if (start_menu_open) fill_rect(left + 8, top + 45, 32, 2, accent);
     }
 
     /* Task manager: one rounded entry per window, Plasma-style indicator. */
@@ -6772,7 +6810,7 @@ static void draw_taskbar(const syscall_window_info_t* windows,
                 more, 0xFFEAF2F8u, aero ? 0xA0000000u : 0u, 2);
     }
     if (!count)
-        wm_text(60, top + 16, "MOSdesk", 0x80EAF2F8u, 0, 2);
+        wm_text(left + 60, top + 16, "MOSdesk", 0x80EAF2F8u, 0, 2);
 
     /* System tray: separator + two-line clock. */
     if (clock_valid) {
@@ -6789,8 +6827,8 @@ static void draw_taskbar(const syscall_window_info_t* windows,
         char date[12];
         mosdesk_format_date(date, year, month, day,
                             desktop_settings.date_format);
-        int32_t center = width - 62;
-        fill_rect(width - 124, top + 10, 1, 28, 0x24FFFFFFu);
+        int32_t center = desk.right - 62;
+        fill_rect(desk.right - 124, top + 10, 1, 28, 0x24FFFFFFu);
         wm_text(center - (int32_t)moswm_text_width(hhmm, 2) / 2, top + 9,
                 hhmm, 0xFFEAF2F8u, aero ? 0xA0000000u : 0u, 2);
         wm_text(center - (int32_t)moswm_text_width(date, 1) / 2, top + 30,
@@ -6982,7 +7020,7 @@ static void draw_taskbar(const syscall_window_info_t* windows,
     }
     popup_layer_end(POPUP_START);
     if (status_message[0])
-        wm_text(8, 8, status_message, 0xFFFFE696u, 0xAA000000u, 2);
+        wm_text(desk.left + 8, desk.top + 8, status_message, 0xFFFFE696u, 0xAA000000u, 2);
 }
 
 /* ------------------------------------------- right-click menu and dialogs */
@@ -7008,12 +7046,13 @@ static void menu_show(click_action_t target, const char* path) {
     menu_x = cursor_x;
     menu_y = cursor_y;
     int32_t height = menu_height();
-    if (menu_x + MENU_WIDTH + 4 > (int32_t)display.width)
-        menu_x = (int32_t)display.width - MENU_WIDTH - 4;
-    if (menu_y + height + 4 > (int32_t)display.height)
-        menu_y = (int32_t)display.height - height - 4;
-    if (menu_x < 4) menu_x = 4;
-    if (menu_y < 4) menu_y = 4;
+    rect_t area = screen_at(cursor_x, cursor_y)->area;
+    if (menu_x + MENU_WIDTH + 4 > area.right)
+        menu_x = area.right - MENU_WIDTH - 4;
+    if (menu_y + height + 4 > area.bottom)
+        menu_y = area.bottom - height - 4;
+    if (menu_x < area.left + 4) menu_x = area.left + 4;
+    if (menu_y < area.top + 4) menu_y = area.top + 4;
     menu_hover = UINT32_MAX;
     menu_open = menu_item_count != 0u;
 }
@@ -7107,9 +7146,8 @@ static void menu_show_for_windows(const syscall_window_info_t* windows,
                  standard_window_icon(windows[i].id), false, true);
     }
     menu_show(CLICK_ACTION_NONE, "");
-    int32_t top = (int32_t)display.height - (int32_t)TASKBAR_HEIGHT - 4 -
-                  menu_height();
-    menu_y = top < 4 ? 4 : top;
+    int32_t top = panel_top() - 4 - menu_height();
+    menu_y = top < desk.top + 4 ? desk.top + 4 : top;
 }
 
 static const cached_window_t* menu_window_entry(menu_action_t action) {
@@ -7220,11 +7258,11 @@ static void draw_context_menu(void) {
 
 static void dialog_bounds(int32_t* x, int32_t* y, int32_t* width,
                           int32_t* height) {
-    *width = display.width > 452u ? 420 : (int32_t)display.width - 32;
+    *width = desk_width() > 452 ? 420 : desk_width() - 32;
     *height = 186;
-    *x = ((int32_t)display.width - *width) / 2;
-    *y = ((int32_t)display.height - (int32_t)TASKBAR_HEIGHT - *height) / 2;
-    if (*y < 8) *y = 8;
+    *x = (desk.left + desk.right - *width) / 2;
+    *y = (desk.top + panel_top() - *height) / 2;
+    if (*y < desk.top + 8) *y = desk.top + 8;
 }
 
 /* The box a dialog is drawn in: a dark rounded frame, or in the Aero
@@ -7291,12 +7329,12 @@ static uint32_t picker_generation;
 
 static void picker_bounds(int32_t* x, int32_t* y, int32_t* width,
                           int32_t* height) {
-    int32_t work = (int32_t)display.height - (int32_t)TASKBAR_HEIGHT;
-    *width = display.width > 532u ? 500 : (int32_t)display.width - 32;
+    int32_t work = panel_top() - desk.top;
+    *width = desk_width() > 532 ? 500 : desk_width() - 32;
     *height = work > 472 ? 440 : work - 32;
-    *x = ((int32_t)display.width - *width) / 2;
-    *y = (work - *height) / 2;
-    if (*y < 8) *y = 8;
+    *x = (desk.left + desk.right - *width) / 2;
+    *y = desk.top + (work - *height) / 2;
+    if (*y < desk.top + 8) *y = desk.top + 8;
 }
 
 static int32_t picker_list_top(void) {
@@ -8105,10 +8143,10 @@ static void browser_key(uint8_t key, uint8_t mods) {
 
 static void auth_dialog_bounds(int32_t* x, int32_t* y,
                                int32_t* width, int32_t* height) {
-    *width = display.width > 552u ? 520 : (int32_t)display.width - 32;
-    *height = display.height > 332u ? 300 : (int32_t)display.height - 32;
-    *x = ((int32_t)display.width - *width) / 2;
-    *y = ((int32_t)display.height - *height) / 2;
+    *width = desk_width() > 552 ? 520 : desk_width() - 32;
+    *height = desk_height() > 332 ? 300 : desk_height() - 32;
+    *x = (desk.left + desk.right - *width) / 2;
+    *y = (desk.top + desk.bottom - *height) / 2;
 }
 
 static void draw_auth_screen(void) {
@@ -8540,8 +8578,8 @@ static rect_t debug_overlay_rect(void) {
                (debug_profiler ? PROFILE_STAGES + 1u : 0u);
     int32_t height = (int32_t)rows * DEBUG_ROW_HEIGHT + 15 +
         (debug_report.valid && debug_fps && debug_profiler ? 9 : 0);
-    int32_t right = (int32_t)display.width - 8;
-    return (rect_t){right - 304, 8, right, 8 + height};
+    int32_t right = desk.right - 8, top = desk.top + 8;
+    return (rect_t){right - 304, top, right, top + height};
 }
 
 static void draw_debug_overlay(void) {
@@ -8681,21 +8719,37 @@ static void draw_window_maybe_animated(const syscall_window_info_t* info,
                                        cached_window_t* entry);
 static void draw_ghosts(void);
 
-/* Paints the scene into the canvas, within the current clip. */
 static const syscall_window_info_t* fullscreen_front(
         const syscall_window_info_t* windows, uint64_t count) {
     if (auth_state != AUTH_NONE || menu_open || dialog_kind != DIALOG_NONE ||
         start_menu_open || sound_menu_open || net_menu_open || !focused_id)
         return NULL;
+    const syscall_window_info_t* front = NULL;
+    bool elsewhere = false;
     for (uint64_t i = 0; i < count; i++) {
-        if (windows[i].id != focused_id) continue;
-        if ((windows[i].flags & SYSCALL_WINDOW_VISIBLE) && borderless(&windows[i]))
-            return &windows[i];
-        return NULL;
+        const syscall_window_info_t* info = &windows[i];
+        if (!window_shown(info)) continue;
+        rect_t area = {info->x, info->y, frame_right(info),
+                       frame_bottom(info)};
+        bool here = rect_overlaps(&area, &desk);
+        if (info->id == focused_id) {
+            if (here) return borderless(info) ? info : NULL;
+            elsewhere = true;
+        } else if (here) {
+            front = info;
+        }
     }
-    return NULL;
+    return elsewhere && front && borderless(front) ? front : NULL;
 }
 
+/* True when a click belongs to a full-screen window alone. */
+static bool fullscreen_click(const syscall_window_info_t* windows,
+                             uint64_t count) {
+    return fullscreen_front(windows, count) &&
+           rect_has(&desk, cursor_x, cursor_y);
+}
+
+/* Paints the scene into the canvas, within the current clip. */
 static void draw_scene(const syscall_window_info_t* windows, uint64_t count) {
     if (auth_state != AUTH_NONE) {
         draw_auth_screen();
@@ -9023,6 +9077,9 @@ static inline bool body_contains(const anim_body_t* body, int32_t px,
 }
 
 /* Everything an animation of this window can touch. */
+static void minimize_target(int32_t left, int32_t right, int32_t* x,
+                            int32_t* y);
+
 static rect_t window_anim_area(const syscall_window_info_t* info,
                                uint32_t kind, uint32_t effect) {
     rect_t area = window_outer_rect((int32_t)info->x, (int32_t)info->y,
@@ -9034,7 +9091,15 @@ static rect_t window_anim_area(const syscall_window_info_t* info,
         area.top -= 30;
         area.bottom += 260;
     } else if (kind == ANIM_KIND_MINIMIZE || kind == ANIM_KIND_RESTORE) {
-        area.bottom = (int32_t)display.height;
+        /* It shrinks to a tenth on its way (see draw_window_animated). */
+        int32_t x, y;
+        minimize_target(area.left, area.right, &x, &y);
+        int32_t w = (area.right - area.left) / 20 + 8;
+        int32_t h = (area.bottom - area.top) / 20 + 8;
+        if (x - w < area.left) area.left = x - w;
+        if (x + w > area.right) area.right = x + w;
+        if (y - h < area.top) area.top = y - h;
+        if (y + h > area.bottom) area.bottom = y + h;
     }
     return area;
 }
@@ -9405,9 +9470,12 @@ static void effect_katana(const anim_ctx_t* c) {
 }
 
 /* The point a minimized window shrinks to, on the panel. */
-static void minimize_target(const anim_body_t* body, int32_t* x, int32_t* y) {
-    *x = (body->left + body->right) / 2;
-    *y = (int32_t)display.height - (int32_t)TASKBAR_HEIGHT / 2;
+static void minimize_target(int32_t left, int32_t right, int32_t* x,
+                            int32_t* y) {
+    *x = (left + right) / 2;
+    if (*x < desk.left + 60) *x = desk.left + 60;
+    if (*x > desk.right - 60) *x = desk.right - 60;
+    *y = desk.bottom - (int32_t)TASKBAR_HEIGHT / 2;
 }
 
 /* Draws one window with its animation; `t` is its progress. */
@@ -9453,7 +9521,7 @@ static void draw_window_animated(const syscall_window_info_t* info,
         int32_t e = kind == ANIM_KIND_MINIMIZE ? ease_in_out(t)
                                                : ANIM_ONE - ease_out(t);
         int32_t tx, ty;
-        minimize_target(&c.body, &tx, &ty);
+        minimize_target(c.body.left, c.body.right, &tx, &ty);
         int32_t cx = (c.body.left + c.body.right) / 2;
         int32_t cy = (c.body.top + c.body.bottom) / 2;
         effect_transform(&c, ANIM_ONE - e * 900 / ANIM_ONE,
@@ -9696,8 +9764,7 @@ static void scene_regions(const syscall_window_info_t* windows,
             (rect_t){x - 5, y - 3, x + width + 5, y + height + 7};
     }
     regions[REGION_PANEL].area = (rect_t){
-        0, (int32_t)display.height - (int32_t)TASKBAR_HEIGHT,
-        (int32_t)display.width, (int32_t)display.height};
+        desk.left, panel_top(), desk.right, desk.bottom};
 
     regions[REGION_START_MENU].signature =
         (((uint64_t)start_menu_open << 32) | hover_start_row) ^
@@ -10082,11 +10149,11 @@ static void move_dragged_window(syscall_window_info_t* windows,
         if (dx < -6 || dx > 6 || dy < -6 || dy > 6)
             desktop_icon_drag_moved = true;
         if (desktop_icon_drag_moved) {
-            int32_t x = desktop_icon_drag_origin_x + dx;
-            int32_t y = desktop_icon_drag_origin_y + dy;
-            int32_t max_x = (int32_t)display.width - 84;
-            int32_t max_y = (int32_t)display.height -
-                            (int32_t)TASKBAR_HEIGHT - 90;
+            /* Kept as a place on the main screen. */
+            int32_t x = desktop_icon_drag_origin_x - desk.left + dx;
+            int32_t y = desktop_icon_drag_origin_y - desk.top + dy;
+            int32_t max_x = desk_width() - 84;
+            int32_t max_y = panel_top() - desk.top - 90;
             if (max_x < 0) max_x = 0;
             if (max_y < 0) max_y = 0;
             if (x < 0) x = 0;
@@ -10186,13 +10253,12 @@ static void on_mouse_down(syscall_window_info_t* windows, uint64_t count) {
     pending_click_action = CLICK_ACTION_NONE;
     /* A full-screen window has the whole screen: the click went to it as
      * a window event already. */
-    if (fullscreen_front(windows, count)) {
+    if (fullscreen_click(windows, count)) {
         last_click_valid = false;
         return;
     }
     desktop_icon_drag_index = UINT32_MAX;
     desktop_icon_drag_moved = false;
-    uint32_t taskbar_y = display.height - TASKBAR_HEIGHT;
     int32_t menu_left, menu_top, menu_width, menu_tall;
     start_menu_bounds(&menu_left, &menu_top, &menu_width, &menu_tall);
     /* The speaker and its menu. */
@@ -10240,9 +10306,9 @@ static void on_mouse_down(syscall_window_info_t* windows, uint64_t count) {
         launcher_activate(row, false);
         return;
     }
-    if ((uint32_t)cursor_y >= taskbar_y) {
+    if (on_panel(cursor_x, cursor_y)) {
         last_click_valid = false;
-        if (cursor_x < 44) {
+        if (cursor_x < desk.left + 44) {
             launcher_open(!start_menu_open);
             return;
         }
@@ -10329,7 +10395,7 @@ static void on_mouse_down(syscall_window_info_t* windows, uint64_t count) {
 static void on_right_down(syscall_window_info_t* windows, uint64_t count) {
     pending_click_action = CLICK_ACTION_NONE;
     last_click_valid = false;
-    if (fullscreen_front(windows, count)) return;
+    if (fullscreen_click(windows, count)) return;
     if (start_menu_open) {
         /* Right-clicking an application in the launcher offers its menu,
          * Add to desktop included. */
@@ -10340,9 +10406,9 @@ static void on_right_down(syscall_window_info_t* windows, uint64_t count) {
             return;
         }
     }
-    if ((uint32_t)cursor_y >= display.height - TASKBAR_HEIGHT) {
+    if (on_panel(cursor_x, cursor_y)) {
         /* Right-clicking the clock offers the date and time settings. */
-        if (cursor_x >= (int32_t)display.width - 124) menu_show_for_clock();
+        if (cursor_x >= desk.right - 124) menu_show_for_clock();
         return;
     }
     syscall_window_info_t* info =
@@ -10391,10 +10457,9 @@ static void update_hover_state(syscall_window_info_t* windows,
 /* Works out what is under the pointer, then names it to the hover fades. */
 static void update_hover(syscall_window_info_t* windows, uint64_t count) {
     update_hover_state(windows, count);
-    int32_t top = (int32_t)display.height - (int32_t)TASKBAR_HEIGHT;
-    int32_t bottom = (int32_t)display.height;
+    int32_t top = panel_top(), bottom = desk.bottom;
     if (hover_taskbar != UINT32_MAX) {
-        rect_t area = {0, top, 48, bottom};
+        rect_t area = {desk.left, top, desk.left + 48, bottom};
         if (hover_taskbar == SOUND_TASKBAR_HOVER ||
             hover_taskbar == NET_TASKBAR_HOVER) {
             int32_t x, y;
@@ -10474,7 +10539,7 @@ static void update_hover_state(syscall_window_info_t* windows,
     if (auth_state == AUTH_NONE && dialog_kind == DIALOG_PICK_FOLDER)
         picker_update_hover();
     if (auth_state != AUTH_NONE || dialog_kind != DIALOG_NONE) return;
-    if (fullscreen_front(windows, count)) return;   /* no taskbar, no frame */
+    if (fullscreen_click(windows, count)) return;   /* no taskbar, no frame */
     if (menu_open) {
         uint32_t item = menu_item_at(cursor_x, cursor_y);
         if (item != UINT32_MAX && menu_items[item].enabled) menu_hover = item;
@@ -10490,8 +10555,8 @@ static void update_hover_state(syscall_window_info_t* windows,
             return;
         }
     }
-    if ((uint32_t)cursor_y >= display.height - TASKBAR_HEIGHT) {
-        if (cursor_x < 44) {
+    if (on_panel(cursor_x, cursor_y)) {
+        if (cursor_x < desk.left + 44) {
             hover_taskbar = 0u;
         } else if (sound_icon_hit(cursor_x, cursor_y)) {
             hover_taskbar = SOUND_TASKBAR_HOVER;
@@ -10563,46 +10628,26 @@ static void on_mouse_up(syscall_window_info_t* windows, uint64_t count,
         syscall_window_info_t* info = &windows[i];
         if (info->id != dragging_id) continue;
         if (drag_mode == DRAG_MOVE) {
-            uint32_t work_height = display.height - TASKBAR_HEIGHT;
+            /* Dropped at a screen's edge: that half of it, or that
+             * quarter at an upper corner. */
+            rect_t work = work_area(screen_at(cursor_x, cursor_y));
             cached_window_t* entry = cache_for(info->id);
-            if (cursor_x < SNAP_DISTANCE && cursor_y < SNAP_DISTANCE) {
+            bool snap_left = cursor_x < work.left + SNAP_DISTANCE;
+            bool snap_right = cursor_x >= work.right - SNAP_DISTANCE;
+            bool snap_top = cursor_y < work.top + SNAP_DISTANCE;
+            uint32_t half = (uint32_t)(work.right - work.left) / 2u;
+            uint32_t tall = (uint32_t)(work.bottom - work.top);
+            if (snap_left || snap_right) {
                 if (entry) save_bounds(entry, info);
                 mos_window_set_flags(info->id,
                     info->flags & ~(SYSCALL_WINDOW_MAXIMIZED |
                                     SYSCALL_WINDOW_FULLSCREEN |
                                     SYSCALL_WINDOW_MINIMIZED));
-                mos_window_set_bounds(info->id, 0, 0,
-                    display.width / 2u - 2u,
-                    work_height / 2u - TITLE_HEIGHT - 2u);
-            } else if (cursor_x >= (int32_t)display.width - SNAP_DISTANCE &&
-                       cursor_y < SNAP_DISTANCE) {
-                if (entry) save_bounds(entry, info);
-                mos_window_set_flags(info->id,
-                    info->flags & ~(SYSCALL_WINDOW_MAXIMIZED |
-                                    SYSCALL_WINDOW_FULLSCREEN |
-                                    SYSCALL_WINDOW_MINIMIZED));
-                mos_window_set_bounds(info->id, display.width / 2u, 0,
-                    display.width / 2u - 2u,
-                    work_height / 2u - TITLE_HEIGHT - 2u);
-            } else if (cursor_x < SNAP_DISTANCE) {
-                if (entry) save_bounds(entry, info);
-                mos_window_set_flags(info->id,
-                    info->flags & ~(SYSCALL_WINDOW_MAXIMIZED |
-                                    SYSCALL_WINDOW_FULLSCREEN |
-                                    SYSCALL_WINDOW_MINIMIZED));
-                mos_window_set_bounds(info->id, 0, 0,
-                    display.width / 2u - 2u,
-                    work_height - TITLE_HEIGHT - 2u);
-            } else if (cursor_x >= (int32_t)display.width - SNAP_DISTANCE) {
-                if (entry) save_bounds(entry, info);
-                mos_window_set_flags(info->id,
-                    info->flags & ~(SYSCALL_WINDOW_MAXIMIZED |
-                                    SYSCALL_WINDOW_FULLSCREEN |
-                                    SYSCALL_WINDOW_MINIMIZED));
-                mos_window_set_bounds(info->id, display.width / 2u, 0,
-                    display.width / 2u - 2u,
-                    work_height - TITLE_HEIGHT - 2u);
-            } else if (cursor_y < SNAP_DISTANCE) {
+                mos_window_set_bounds(info->id,
+                    (uint32_t)work.left + (snap_left ? 0u : half),
+                    (uint32_t)work.top, half - 2u,
+                    (snap_top ? tall / 2u : tall) - TITLE_HEIGHT - 2u);
+            } else if (snap_top) {
                 set_window_mode(info, entry, MODE_MAXIMIZED);
             } else if (window_mode(info) != MODE_NORMAL) {
                 set_window_mode(info, entry, MODE_NORMAL);
@@ -10794,12 +10839,7 @@ static void route_input(const syscall_input_event_t* input,
             cursor_y += scaled_y / 100;
             mouse_remainder_x = scaled_x % 100;
             mouse_remainder_y = scaled_y % 100;
-            if (cursor_x < 0) cursor_x = 0;
-            if (cursor_y < 0) cursor_y = 0;
-            if ((uint32_t)cursor_x >= display.width)
-                cursor_x = (int32_t)display.width - 1;
-            if ((uint32_t)cursor_y >= display.height)
-                cursor_y = (int32_t)display.height - 1;
+            screens_keep(&cursor_x, &cursor_y);
         } else if (input->type == SYSCALL_INPUT_MOUSE_BUTTON) {
             bool was_down =
                 (previous_buttons & SYSCALL_INPUT_BTN_LEFT) != 0;
@@ -10820,12 +10860,7 @@ static void route_input(const syscall_input_event_t* input,
         cursor_y += scaled_y / 100;
         mouse_remainder_x = scaled_x % 100;
         mouse_remainder_y = scaled_y % 100;
-        if (cursor_x < 0) cursor_x = 0;
-        if (cursor_y < 0) cursor_y = 0;
-        if ((uint32_t)cursor_x >= display.width)
-            cursor_x = (int32_t)display.width - 1;
-        if ((uint32_t)cursor_y >= display.height)
-            cursor_y = (int32_t)display.height - 1;
+        screens_keep(&cursor_x, &cursor_y);
         if (menu_open || dialog_kind != DIALOG_NONE) return;
         move_dragged_window(windows, count);
         syscall_window_info_t* under =
@@ -11012,19 +11047,20 @@ static void fit_new_window(syscall_window_info_t* info) {
     if (borderless(info) || (info->flags & (SYSCALL_WINDOW_FULLSCREEN |
                                             SYSCALL_WINDOW_MAXIMIZED)))
         return;
-    uint32_t work_height = display.height - TASKBAR_HEIGHT;
-    if (display.width <= 64u || work_height <= TITLE_HEIGHT + 64u) return;
-    uint32_t max_w = display.width - 2u;
-    uint32_t max_h = work_height - TITLE_HEIGHT - 2u;
+    rect_t work = work_area(window_screen(info));
+    if (work.right - work.left <= 64 ||
+        work.bottom - work.top <= (int32_t)TITLE_HEIGHT + 64)
+        return;
+    uint32_t max_w = (uint32_t)(work.right - work.left) - 2u;
+    uint32_t max_h = (uint32_t)(work.bottom - work.top) - TITLE_HEIGHT - 2u;
     uint32_t w = info->width < max_w ? info->width : max_w;
     uint32_t h = info->height < max_h ? info->height : max_h;
     int32_t x = info->x, y = info->y;
-    if (x + (int32_t)w + 2 > (int32_t)display.width)
-        x = (int32_t)display.width - (int32_t)w - 2;
-    if (y + (int32_t)(h + TITLE_HEIGHT) + 2 > (int32_t)work_height)
-        y = (int32_t)work_height - (int32_t)(h + TITLE_HEIGHT) - 2;
-    if (x < 0) x = 0;
-    if (y < 0) y = 0;
+    if (x + (int32_t)w + 2 > work.right) x = work.right - (int32_t)w - 2;
+    if (y + (int32_t)(h + TITLE_HEIGHT) + 2 > work.bottom)
+        y = work.bottom - (int32_t)(h + TITLE_HEIGHT) - 2;
+    if (x < work.left) x = work.left;
+    if (y < work.top) y = work.top;
     if (w == info->width && h == info->height && x == info->x && y == info->y)
         return;
     if (mos_window_set_bounds(info->id, (uint32_t)x, (uint32_t)y, w, h) ==
@@ -11212,6 +11248,16 @@ int main(void) {
             /* A window that has just appeared takes the keyboard focus. */
             if (entry && !entry->announced) {
                 entry->announced = true;
+                /* Programs count from the corner of the main screen. */
+                if (windows[i].id != browser_window_id &&
+                    window_mode(&windows[i]) == MODE_NORMAL) {
+                    windows[i].x += desk.left;
+                    windows[i].y += desk.top;
+                    if (desk.left || desk.top)
+                        mos_window_set_bounds(windows[i].id,
+                            (uint32_t)windows[i].x, (uint32_t)windows[i].y,
+                            windows[i].width, windows[i].height);
+                }
                 fit_new_window(&windows[i]);
                 if (windows[i].flags & SYSCALL_WINDOW_VISIBLE)
                     focus_window(&windows[i]);

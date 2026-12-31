@@ -74,6 +74,10 @@ typedef struct {
 #define SYS_DISPLAY_INFO  2u
 #define SYS_DISPLAY_MODES 3u
 #define SYS_DISPLAY_SET   4u
+#define SYS_DISPLAY_LAYOUT  5u
+#define SYS_DISPLAY_CHANGES 6u
+#define SYS_DISPLAY_MAX 8u
+#define SYS_DISPLAY_MODES_MAX 64u
 
 #define SYS_DISPLAY_SET_NOW   (1u << 0)  // switch now (SYS_DISPLAY_CAN_SWITCH); the window
                                          // manager then reads SYS_GRAPHICS_INFO again
@@ -85,6 +89,8 @@ typedef struct {
 #define SYS_DISPLAY_CAN_SAVE   (1u << 1)
 #define SYS_DISPLAY_ON_TRIAL   (1u << 2)  // this start tries wanted_width x wanted_height: ask
                                           // the user, and SAVE it if they want to keep it
+
+#define SYS_DISPLAY_SHOWN      (1u << 3)  // it shows a part of the desktop
 
 #define SYS_DISPLAY_MODE_CURRENT   (1u << 0)
 #define SYS_DISPLAY_MODE_PREFERRED (1u << 1)  // the screen's own, as far as it is known
@@ -106,9 +112,16 @@ typedef struct {
     uint32_t saved_height;
     uint32_t wanted_width;     // ON_TRIAL: what this start asked for (compare with width)
     uint32_t wanted_height;
-    int32_t  x;                // where it is on the desktop (0, 0 with one display)
+    int32_t  x;                // where it is on the desktop
     int32_t  y;
     uint32_t reserved[5];
     char     name[32];         // the screen's name, "" = not known
     char     adapter[64];      // the graphics card
 } syscall_display_info_t;
+
+typedef struct {
+    uint32_t display;
+    int32_t  x;                // its top left corner on the desktop, from 0
+    int32_t  y;
+    uint32_t reserved;
+} syscall_display_place_t;
