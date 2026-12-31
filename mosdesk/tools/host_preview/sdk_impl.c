@@ -209,36 +209,81 @@ uint64_t mos_window_present(uint32_t id, const uint32_t* px, uint32_t pitch, int
     harness_windows[i].frame_version++; return 0;
 }
 
-/* One display that switches at once, like QEMU's. */
+/* Displays that switch at once, like QEMU's; harness_displays gives further
+ * ones, with refresh rates. harness_w x harness_h is what the kernel shows:
+ * all of them once there is a layout. */
 #include "display.h"
 #include "graphics.h"
+harness_display_t harness_displays[4] = {{.name = "QEMU Monitor"}};
+uint32_t harness_display_count = 1;
+static void first_display(void) {
+    if (!harness_displays[0].width) {
+        harness_displays[0].width = harness_w;
+        harness_displays[0].height = harness_h;
+    }
+}
+uint32_t mos_display_count(void) { return harness_display_count; }
+uint64_t mos_display_changes(void) { return harness_display_count; }
 uint64_t mos_display_info(uint32_t d, syscall_display_info_t* i) {
-    if (d) return SYS_ERR_NOTFOUND;
+    if (d >= harness_display_count) return SYS_ERR_NOTFOUND;
+    first_display();
+    const harness_display_t* h = &harness_displays[d];
     memset(i, 0, sizeof(*i));
     i->size = sizeof(*i);
-    i->flags = SYS_DISPLAY_CAN_SWITCH | SYS_DISPLAY_CAN_SAVE;
-    i->width = harness_w;
-    i->height = harness_h;
-    strcpy(i->name, "QEMU Monitor");
+    i->flags = SYS_DISPLAY_CAN_SWITCH | (d ? 0u : SYS_DISPLAY_CAN_SAVE) | (h->shown || !d ? SYS_DISPLAY_SHOWN : 0u);
+    i->width = h->width;
+    i->height = h->height;
+    i->refresh_mhz = h->refresh_mhz;
+    i->x = h->x;
+    i->y = h->y;
+    strcpy(i->name, h->name);
     strcpy(i->adapter, "QEMU/Bochs standard VGA");
     return SYS_SUCCESS;
 }
 uint32_t mos_display_modes(uint32_t d, syscall_display_mode_t* m, uint32_t max) {
     static const uint16_t sizes[][2] = {{3840, 2160}, {2560, 1440}, {1920, 1080}, {1600, 900},
                                         {1366, 768}, {1280, 720}, {1024, 768}};
+    static const uint32_t rates[] = {143998, 119982, 59951};
+    if (d >= harness_display_count) return 0;
+    first_display();
+    const harness_display_t* h = &harness_displays[d];
     uint32_t n = 0;
-    for (; !d && n < 7u && n < max; n++)
-        m[n] = (syscall_display_mode_t){sizes[n][0], sizes[n][1], 0,
-            sizes[n][0] == harness_w && sizes[n][1] == harness_h ? SYS_DISPLAY_MODE_CURRENT : 0};
+    for (uint32_t k = 0; k < 7u; k++)
+        for (uint32_t r = 0; r < (h->refresh_mhz && k ? 3u : 1u) && n < max; r++) {
+            uint32_t rate = !h->refresh_mhz ? 0 : k ? rates[r] : 59997;
+            m[n++] = (syscall_display_mode_t){sizes[k][0], sizes[k][1], rate,
+                sizes[k][0] == h->width && sizes[k][1] == h->height && rate == h->refresh_mhz ? SYS_DISPLAY_MODE_CURRENT : 0};
+        }
     return n;
 }
-uint64_t mos_display_set(uint32_t d, uint32_t w, uint32_t h, uint32_t flags) {
-    if (d) return SYS_ERR_NOTFOUND;
+uint64_t mos_display_set_mode(uint32_t d, uint32_t w, uint32_t h, uint32_t refresh, uint32_t flags) {
+    if (d >= harness_display_count) return SYS_ERR_NOTFOUND;
+    first_display();
     if (flags & SYS_DISPLAY_SET_NOW) {
-        harness_w = w ? w : 1920;
-        harness_h = h ? h : 1080;
-        free(harness_fb);
-        harness_fb = NULL;
+        harness_displays[d].width = w ? w : 1920;
+        harness_displays[d].height = h ? h : 1080;
+        if (harness_displays[d].refresh_mhz && refresh) harness_displays[d].refresh_mhz = refresh;
+        mos_display_layout(NULL, 0);
     }
+    return SYS_SUCCESS;
+}
+uint64_t mos_display_set(uint32_t d, uint32_t w, uint32_t h, uint32_t flags) {
+    return mos_display_set_mode(d, w, h, 0, flags);
+}
+uint64_t mos_display_layout(const syscall_display_place_t* p, uint32_t n) {
+    first_display();
+    uint32_t w = n ? 0 : harness_displays[0].width, h = n ? 0 : harness_displays[0].height;
+    for (uint32_t i = 0; i < harness_display_count; i++) harness_displays[i].shown = false;
+    for (uint32_t i = 0; i < n; i++) {
+        harness_display_t* d = &harness_displays[p[i].display];
+        d->shown = true;
+        d->x = p[i].x;
+        d->y = p[i].y;
+        if (w < (uint32_t)d->x + d->width) w = (uint32_t)d->x + d->width;
+        if (h < (uint32_t)d->y + d->height) h = (uint32_t)d->y + d->height;
+    }
+    if (w != harness_w || h != harness_h) { free(harness_fb); harness_fb = NULL; }
+    harness_w = w;
+    harness_h = h;
     return SYS_SUCCESS;
 }

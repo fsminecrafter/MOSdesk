@@ -1188,7 +1188,32 @@ static void draw_window(void) {
     draw_settings_message();
 }
 
+/* mosWM writes some of the settings itself, after this program read them:
+ * the volume, where desktop icons were put and the modes of further screens.
+ * They are taken as they are now, so that saving does not undo them. */
+static void take_desktop_changes(mosdesk_settings_t* settings) {
+    mosdesk_settings_t now = mosdesk_settings_load();
+    memcpy(settings->desktop_icon_x, now.desktop_icon_x,
+           sizeof(now.desktop_icon_x));
+    memcpy(settings->desktop_icon_y, now.desktop_icon_y,
+           sizeof(now.desktop_icon_y));
+    settings->audio_volume = now.audio_volume;
+    settings->audio_muted = now.audio_muted;
+    memcpy(settings->audio_output, now.audio_output,
+           sizeof(now.audio_output));
+    for (uint32_t i = 0; i < MOSDESK_DISPLAYS_MAX; i++) {
+        mosdesk_display_t* entry = &settings->displays[i];
+        if (!entry->name[0]) *entry = now.displays[i];
+        if (memcmp(entry->name, now.displays[i].name, sizeof(entry->name)))
+            continue;
+        entry->width = now.displays[i].width;
+        entry->height = now.displays[i].height;
+        entry->refresh_mhz = now.displays[i].refresh_mhz;
+    }
+}
+
 static void save_preferences(const mosdesk_settings_t* previous) {
+    take_desktop_changes(&preferences);
     if (!mosdesk_settings_save(&preferences)) {
         preferences = *previous;
         strcpy(settings_message, "Unable to save settings.");
@@ -1217,6 +1242,7 @@ static void save_login_password(void) {
     }
     updated.login_enabled = 1u;
     updated.onboarding_complete = 1u;
+    take_desktop_changes(&updated);
     if (!mosdesk_settings_save(&updated)) {
         strcpy(settings_message, "Unable to save password settings.");
         return;

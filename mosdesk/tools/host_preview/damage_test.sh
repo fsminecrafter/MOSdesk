@@ -17,11 +17,19 @@ for fonts in 1 0; do
     "$S/0:/programs/mosWM/assets/cursors/Posy"
   cp "$ROOT/mosWM/assets/cursors/Posy/arrow.cur" \
     "$S/0:/programs/mosWM/assets/cursors/Posy/"
-  if [ "$fonts" = 1 ]; then
-    cp "$ROOT"/mosdesk/fonts/*.otf "$S/0:/programs/mosWM/assets/fonts/"
-  fi
-  (cd "$S" && "$WORK/damage_test" "${1:-600}")
 done
-(cd "$WORK/run1" && "$WORK/damage_test" "${1:-600}" "" nolayer)
-(cd "$WORK/run1" && STYLE=1 MANY=1 "$WORK/damage_test" "${1:-600}")
-(cd "$WORK/run1" && SCALE=2 "$WORK/damage_test" "${1:-600}")
+cp "$ROOT"/mosdesk/fonts/*.otf "$WORK/run1/0:/programs/mosWM/assets/fonts/"
+# Each in its own process, four at a time.
+STEPS=${1:-600}
+run() { # name, folder, settings, further arguments
+  if (cd "$WORK/$2" && env $3 "$WORK/damage_test" "$STEPS" $4) \
+    >"$WORK/$1.log" 2>&1; then result=ok; else result=FAILED; fi
+  echo "== $1: $result"; cat "$WORK/$1.log"
+  [ "$result" = ok ] || touch "$WORK/failed"
+}
+run plain run1 A=1 "" & run bitmap-font run0 A=1 "" &
+run no-layer run1 A=1 "/dev/null nolayer" & run many-aero run1 "STYLE=1 MANY=1" "" &
+wait
+run scale-200 run1 SCALE=2 "" & run three-screens run1 SCREENS=1 "" &
+wait
+[ ! -e "$WORK/failed" ]

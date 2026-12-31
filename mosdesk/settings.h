@@ -86,8 +86,27 @@
 #define MOSDESK_SCALE_AUTO 0u       /* 200 % on screens of 1800 lines and up */
 #define MOSDESK_SCALE_100 1u
 #define MOSDESK_SCALE_200 2u
+/* Where a screen is, seen from the main one. */
+#define MOSDESK_PLACE_RIGHT 0u
+#define MOSDESK_PLACE_LEFT 1u
+#define MOSDESK_PLACE_ABOVE 2u
+#define MOSDESK_PLACE_BELOW 3u
+#define MOSDESK_PLACE_SAME 4u           /* the same picture */
+#define MOSDESK_PLACE_OFF 5u
+#define MOSDESK_DISPLAYS_MAX 4u
+#define MOSDESK_DISPLAY_NAME_SIZE 16u
 #define MOSDESK_TIME_DEFAULT_URL \
     "https://timeapi.io/api/v1/time/current/unix_ms"
+
+typedef struct {
+    /* The screen this is about: with another one in its place it does not
+     * count. */
+    char name[MOSDESK_DISPLAY_NAME_SIZE];
+    uint32_t place;                     /* MOSDESK_PLACE_* */
+    uint32_t width;                     /* 0: the screen's own */
+    uint32_t height;
+    uint32_t refresh_mhz;               /* 0: the fastest */
+} mosdesk_display_t;
 
 typedef struct {
     uint32_t magic;
@@ -138,7 +157,19 @@ typedef struct {
     uint32_t display_request;
     uint32_t display_request_width;
     uint32_t display_request_height;
+    uint32_t display_request_refresh;   /* mHz, 0: the fastest */
+    uint32_t display_request_display;   /* SYS_DISPLAY's number */
+    /* Several screens, in the order of their numbers. Settings chooses the
+     * places; mosWM keeps the modes here (the kernel keeps screen 0's). */
+    uint32_t display_main;
+    mosdesk_display_t displays[MOSDESK_DISPLAYS_MAX];
 } mosdesk_settings_t;
+
+/* The layout before several screens: a file of this size is the leading
+ * part of mosdesk_settings_t. */
+typedef struct {
+    uint8_t leading[offsetof(mosdesk_settings_t, display_request_refresh)];
+} mosdesk_settings_v12_t;
 
 /* The layout before the display scale: a file of this size is the leading
  * part of mosdesk_settings_t. */
@@ -470,9 +501,10 @@ static inline mosdesk_settings_t mosdesk_settings_load(void) {
                 (uintptr_t)&settings, sizeof(settings)) !=
             (long)sizeof(settings))
             settings = mosdesk_settings_default();
-    } else if (size == (long)sizeof(mosdesk_settings_v11_t) ||
+    } else if (size == (long)sizeof(mosdesk_settings_v12_t) ||
+               size == (long)sizeof(mosdesk_settings_v11_t) ||
                size == (long)sizeof(mosdesk_settings_v10_t)) {
-        /* v11 and v10 are the leading part; the scale is automatic and the
+        /* v12 to v10 are the leading part; the scale is automatic and the
          * window background follows the style. */
         if ((long)MOSDESK_SYSCALL(SYS_READ, (uintptr_t)fd,
                 (uintptr_t)&settings, (uint64_t)size) != size)
@@ -648,6 +680,13 @@ static inline mosdesk_settings_t mosdesk_settings_load(void) {
         settings.window_background = MOSDESK_WINDOW_BG_THEME;
     if (settings.display_scale > MOSDESK_SCALE_200)
         settings.display_scale = MOSDESK_SCALE_AUTO;
+    if (settings.display_main >= MOSDESK_DISPLAYS_MAX)
+        settings.display_main = 0u;
+    for (uint32_t i = 0; i < MOSDESK_DISPLAYS_MAX; i++) {
+        settings.displays[i].name[MOSDESK_DISPLAY_NAME_SIZE - 1u] = '\0';
+        if (settings.displays[i].place > MOSDESK_PLACE_OFF)
+            settings.displays[i].place = MOSDESK_PLACE_RIGHT;
+    }
     /* An unusable name is asked for again rather than used as a path. */
     if (!mosdesk_username_valid(settings.username))
         settings.username[0] = '\0';
@@ -689,6 +728,33 @@ static inline bool mosdesk_settings_save(const mosdesk_settings_t* settings) {
 }
 
 /* ---------------------------------------------------------------- display */
+
+/* The settings of a screen, or NULL when they are about another one. */
+static inline mosdesk_display_t* mosdesk_display_entry(
+        mosdesk_settings_t* settings, uint32_t display, const char* name) {
+    if (display >= MOSDESK_DISPLAYS_MAX) return NULL;
+    mosdesk_display_t* entry = &settings->displays[display];
+    if (!entry->name[0]) return NULL;
+    for (uint32_t i = 0; i + 1u < MOSDESK_DISPLAY_NAME_SIZE; i++) {
+        if (entry->name[i] != name[i]) return NULL;
+        if (!name[i]) break;
+    }
+    return entry;
+}
+
+/* The same, made for this screen when there is none yet. */
+static inline mosdesk_display_t* mosdesk_display_claim(
+        mosdesk_settings_t* settings, uint32_t display, const char* name) {
+    if (display >= MOSDESK_DISPLAYS_MAX) return NULL;
+    mosdesk_display_t* entry = mosdesk_display_entry(settings, display, name);
+    if (entry) return entry;
+    entry = &settings->displays[display];
+    *entry = (mosdesk_display_t){0};
+    if (!name[0]) name = "Screen";      /* never empty: that means unused */
+    for (uint32_t i = 0; i + 1u < MOSDESK_DISPLAY_NAME_SIZE && name[i]; i++)
+        entry->name[i] = name[i];
+    return entry;
+}
 
 /* 1 or 2: how many screen pixels one of the desktop's is wide. 200 % only
  * where at least 800 x 540 are left to work with. */
