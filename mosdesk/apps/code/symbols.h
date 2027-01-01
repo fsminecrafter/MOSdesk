@@ -44,6 +44,14 @@ static int definition_score(int lang, const char* s, int n, const char* w, int w
             else if (p == a && e < n && s[e] == '=') sc = 60;
         } else if (lang == LANG_MAKE) {
             if (p == 0 && e < n && (s[e] == ':' || s[e] == '=' || s[e] == '?')) sc = 90;
+        } else if (lang == LANG_JAVA) {
+            if (s[a] == '/' || s[a] == '*' || sy_is(s, n, a, "return") || sy_is(s, n, a, "import")) return 0;
+            if (sy_is(s, n, i, "class") || sy_is(s, n, i, "interface") || sy_is(s, n, i, "enum") || sy_is(s, n, i, "record")) sc = 100;
+            else if (sy_is(s, n, i, "new") || sy_is(s, n, i, "else") || sy_is(s, n, i, "throw") || sy_is(s, n, i, "case")) sc = 0;
+            else if (prev > a && (hs_word((unsigned char)s[prev - 1]) || s[prev - 1] == '>' || s[prev - 1] == ']')) {     /* a type before it */
+                if (e < n && s[e] == '(') sc = s[n - 1] == ';' && sy_find(s, n, e, '{') == n ? 60 : 95;
+                else if (e < n && (s[e] == ';' || (s[e] == '=' && !(e + 1 < n && s[e + 1] == '=')))) sc = a <= 4 ? 80 : 45;
+            }
         } else if (lang == LANG_C) {
             int last = n; while (last > 0 && (s[last - 1] == ' ' || s[last - 1] == '\t')) last--;
             if (s[a] == '/' || s[a] == '*') return 0;                          /* a comment */
@@ -134,6 +142,48 @@ static int has_main(const char* t, int len) {
             if (definition_score(LANG_C, t + a, e - a, "main", 4, &at) >= 100) return 1;
             if (sy_is(t, len, a, "main") && a + 4 < e && t[sy_skip(t, len, a + 4)] == '(') return 1;    /* the type on the line above */
         }
+        a = e + 1;
+    }
+    return 0;
+}
+
+/* ---- Java ---- */
+/* Is there a main method: "void main(", with or without public static? */
+static int java_has_main(const char* t, int len) {
+    int i = 0, k;
+    while (i < len) {
+        if (t[i] == '/' && i + 1 < len && t[i + 1] == '/') { i = sy_find(t, len, i, '\n'); continue; }
+        if (t[i] == '/' && i + 1 < len && t[i + 1] == '*') {
+            for (i += 2; i + 1 < len && !(t[i] == '*' && t[i + 1] == '/'); i++) {}
+            i += 2; continue;
+        }
+        if (sy_is(t, len, i, "void")) {
+            k = sy_skip(t, len, i + 4);
+            if (k > i + 4 && sy_is(t, len, k, "main")) {
+                k = sy_skip(t, len, k + 4);
+                if (k < len && t[k] == '(') return 1;
+            }
+        }
+        i++;
+    }
+    return 0;
+}
+/* The name in "package a.b;" as "a.b"; "" without one. Returns how many
+ * folders deep it is. */
+static int java_package(const char* t, int len, char* out, int cap) {
+    int a = 0, e, k, o = 0, deep;
+    out[0] = 0;
+    while (a < len) {
+        e = sy_find(t, len, a, '\n');
+        k = sy_skip(t, e, a);
+        if (sy_is(t, e, k, "package") && k + 7 < e && (t[k + 7] == ' ' || t[k + 7] == '\t')) {
+            for (k += 7; k < e && t[k] != ';' && o < cap - 1; k++)
+                if (t[k] == '.' || hs_word((unsigned char)t[k])) out[o++] = t[k];
+            out[o] = 0;
+            for (deep = o > 0, k = 0; k < o; k++) deep += out[k] == '.';
+            return deep;
+        }
+        if (sy_is(t, e, k, "import") || sy_is(t, e, k, "class") || sy_is(t, e, k, "public")) break;
         a = e + 1;
     }
     return 0;

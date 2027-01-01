@@ -834,15 +834,16 @@ static int find_program(const char* name, char* outp, size_t cap) {
         if (mos_exists(path) == 1) { strlcpy_safe(outp, path, cap); return 1; }
         return 0;
     }
-    const char* forms[6][3] = {
+    const char* forms[7][3] = {
         {"0:/programs/", name, ".run"},
         {"0:/programs/mos_", name, ".run"},
         {"0:/programs/", name, ""},
         {"0:/gcc/bin/", name, ""},      /* gcc, g++, ld, ... */
+        {"0:/java/bin/", name, ""},     /* java, javac, jar, ... */
         {NULL, name, ".run"},           /* the current folder */
         {NULL, name, ""},
     };
-    for (int i = 0; i < 6; i++) {
+    for (int i = 0; i < 7; i++) {
         if (forms[i][0]) strlcpy_safe(path, forms[i][0], sizeof path);
         else {
             strlcpy_safe(path, cwd, sizeof path);

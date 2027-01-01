@@ -2,7 +2,7 @@
  * run.h - building and running from Code (included by main.c)
  *
  *   - the panel under the text: Output, Problems, Search
- *   - building with gcc, g++ or msdk, and running what was built, with its
+ *   - building with gcc, g++, msdk or javac, and running what was built, with its
  *     output shown and what you type handed to it
  *   - problems: the compiler's messages, in the text and as a list
  *   - find in files, go to definition and back, words from included headers
@@ -12,6 +12,7 @@
 #define CODE_RUN_H
 
 #define GCC_BIN   "0:/gcc/bin/"
+#define JAVA_BIN  "0:/java/bin/"
 #define SDK_INC   "0:/sdk/include"
 #define GCC_INC   "0:/gcc/include"
 #define PH_HDR    30                   /* the panel's header */
@@ -23,6 +24,7 @@ static int ends(const char* s, const char* e) {
 }
 static int is_cxx_file(const char* p) { return ends(p, ".cpp") || ends(p, ".cc") || ends(p, ".cxx"); }
 static int is_source_file(const char* p) { return ends(p, ".c") || is_cxx_file(p); }
+static int is_java_file(const char* p) { return ends(p, ".java"); }
 static void join(char* out, int cap, const char* dir, const char* name) {
     strlcpy_safe(out, dir, (size_t)cap);
     if (out[0] && out[strlen(out) - 1] != '/') cat(out, cap, "/");
@@ -251,9 +253,10 @@ static void out_say(int style, const char* a, const char* b, const char* c) {   
  *  Building and running
  * =========================================================================== */
 enum { JOB_NONE, JOB_BUILD, JOB_RUN };
-static int job, jobRun, jobMsdk, jobStopping, jobTimer, jobBusyDots;
+static int job, jobRun, jobMsdk, jobJava, jobStopping, jobTimer, jobBusyDots;
 static long jobPid, jobStart;
 static char jobDir[PATH_MAX_], jobOut[PATH_MAX_], jobName[64];
+static char jobClasses[PATH_MAX_], jobMain[200];                 /* Java: where its classes go, and the one to start */
 static Doc* jobDoc; static int jobCaret, jobVer;                  /* where the caret was: a failed build only moves it when you waited */
 static uint32_t builtHash, jobHash; static char builtOut[PATH_MAX_];
 static char inBuf[400]; static int inLen, inEnded;                /* the line being typed for the program */
@@ -280,7 +283,7 @@ static uint32_t srcHash; static long srcBytes; static int srcFiles;
 static void hash_bytes(const char* s, int n) { while (n-- > 0) srcHash = (srcHash ^ (unsigned char)*s++) * 16777619u; }
 static int hash_file(const char* p) {
     int n; char* t;
-    if (ends(p, ".run") || ends(p, ".part")) return 1;
+    if (ends(p, ".run") || ends(p, ".part") || ends(p, ".class")) return 1;
     if (++srcFiles > 600 || srcBytes > (16 << 20)) return 0;
     if (!(t = read_whole(p, 8 << 20, &n))) return 0;
     hash_bytes(p, (int)strlen(p) + 1); hash_bytes(t, n); srcBytes += n;
@@ -297,6 +300,22 @@ static int add_source(const char* p) {
     if (!(c = (char*)malloc(n))) return 0;
     memcpy(c, u, n); srcList[nsrc++] = c;
     return 1;
+}
+
+/* The Java file to start: the open one when it has a main method, or the
+ * Main.java at or above it. */
+static int find_java(char* file) {
+    char dir[PATH_MAX_], p[PATH_MAX_]; int up, java = !D->untitled && is_java_file(D->path);
+    if (java && java_has_main(D->text, D->len)) { strlcpy_safe(file, D->path, PATH_MAX_); return 1; }
+    if (!java && !D->untitled && is_source_file(D->path)) return 0;
+    if (D->untitled) strlcpy_safe(dir, treeRoot, PATH_MAX_); else dir_of(D->path, dir, PATH_MAX_);
+    for (up = 0; up < 8 && !is_drive_root(dir); up++) {
+        join(file, PATH_MAX_, dir, "Main.java"); if (is_file(file)) return 1;
+        if (!strcmp(dir, treeRoot)) break;
+        strlcpy_safe(p, dir, sizeof p); dir_of(p, dir, PATH_MAX_);
+    }
+    if (java) { strlcpy_safe(file, D->path, PATH_MAX_); return 1; }
+    return 0;
 }
 
 /* What to build: a folder with a main.c or main.cpp at or above the open
@@ -335,8 +354,12 @@ static int job_spawn(int kind, const char* const* argv, const char* cwd) {
 }
 
 static void run_built(void) {
-    static char words[sizeof runArgs]; const char* a[34]; int n = 0, i = 0, o = 0; char q;
-    a[n++] = jobOut;
+    static char words[sizeof runArgs]; const char* a[38]; int n = 0, i = 0, o = 0; char q;
+    if (jobJava) {
+        static char cp[PATH_MAX_ + 2];
+        path_to_unix(jobClasses, cp, sizeof cp);
+        a[n++] = JAVA_BIN "java"; a[n++] = "-cp"; a[n++] = cp; a[n++] = jobMain;
+    } else a[n++] = jobOut;
     while (runArgs[i] && n < 32) {                                /* words, "several words" */
         while (runArgs[i] == ' ') i++;
         if (!runArgs[i]) break;
@@ -350,14 +373,68 @@ static void run_built(void) {
     if (job_spawn(JOB_RUN, a, jobDir)) focus = F_PANEL;
 }
 
+static int save_changed(void) {
+    int i;
+    for (i = 0; i < ntabs; i++)
+        if (tabs[i]->modified && !tabs[i]->untitled && !do_save_to(tabs[i], tabs[i]->path)) return 0;
+    return 1;
+}
+static void building(const char* what, const char* more) {
+    out_clear(); probs_clear(); probStepped = 0;
+    if (!panelOpen || panelTab == PT_SEARCH) panel_show(PT_OUTPUT); else panelTab = PT_OUTPUT;
+    out_say(OUT_DIM, "Building ", what, more);
+    jobDoc = D; jobCaret = D->caret; jobVer = D->ver;
+    builtHash = 0;
+}
+/* Java: javac compiles the file and the ones it uses; the classes go to
+ * "classes", next to the folder of the outermost package. */
+static void java_start(const char* file, int run) {
+    static char root[PATH_MAX_], rootU[PATH_MAX_ + 2], outU[PATH_MAX_ + 2], fileU[PATH_MAX_ + 2];
+    const char* a[12]; char p[PATH_MAX_], pkg[120]; char* t; char* dot; int n = 0, len = 0, deep = 0;
+    if (!is_file(JAVA_BIN "javac")) {
+        out_clear(); panel_show(PT_OUTPUT);
+        out_say(OUT_BAD, "Java is not on this drive (0:/java).", "", "");
+        out_say(OUT_DIM, "Tick \"Java 25\" in build.sh to get an ISO that has it.", "", "");
+        return;
+    }
+    if (!save_changed()) return;
+    pkg[0] = 0;
+    if ((t = read_whole(file, 8 << 20, &len))) { deep = java_package(t, len, pkg, sizeof pkg); free(t); }
+    for (dir_of(file, root, PATH_MAX_); deep > 0 && !is_drive_root(root); deep--) { strlcpy_safe(p, root, sizeof p); dir_of(p, root, PATH_MAX_); }
+    strlcpy_safe(jobDir, root, sizeof jobDir);
+    strlcpy_safe(jobName, base_name(file), sizeof jobName);
+    if ((dot = strrchr(jobName, '.'))) *dot = 0;
+    strlcpy_safe(jobMain, pkg, sizeof jobMain); if (pkg[0]) cat(jobMain, sizeof jobMain, "."); cat(jobMain, sizeof jobMain, jobName);
+    join(jobClasses, sizeof jobClasses, root, "classes");
+    strlcpy_safe(p, jobMain, sizeof p);
+    for (n = 0; p[n]; n++) if (p[n] == '.') p[n] = '/';
+    join(jobOut, sizeof jobOut, jobClasses, p); cat(jobOut, sizeof jobOut, ".class");
+    jobJava = 1; jobMsdk = 0; jobRun = run;
+
+    srcHash = 2166136261u + (uint32_t)noWarnings; srcBytes = 0; srcFiles = 0;
+    jobHash = walk(root, 0, hash_file) ? srcHash : 0;
+    if (jobHash && jobHash == builtHash && !strcmp(builtOut, jobOut) && is_file(jobOut)) {
+        if (run) { out_clear(); run_built(); }
+        else set_msg("Nothing changed since the last build", 0);
+        return;
+    }
+    path_to_unix(root, rootU, sizeof rootU); path_to_unix(jobClasses, outU, sizeof outU); path_to_unix(file, fileU, sizeof fileU);
+    n = 0;
+    a[n++] = JAVA_BIN "javac"; a[n++] = noWarnings ? "-nowarn" : "-Xlint"; a[n++] = "-g";
+    a[n++] = "-sourcepath"; a[n++] = rootU; a[n++] = "-d"; a[n++] = outU; a[n++] = fileU; a[n] = NULL;
+    building(base_name(file), "");
+    job_spawn(JOB_BUILD, a, root);
+}
+
 static int saveThenBuild;                                        /* what to do after Save As: 1 build, 2 build and run */
 static void build_start(int run, int onlyFile) {
     static const char* a[560]; static char dirU[PATH_MAX_ + 2], outU[PATH_MAX_ + 2], fileU[PATH_MAX_ + 2], incA[PATH_MAX_ + 16], incB[PATH_MAX_ + 16];
     char dir[PATH_MAX_], file[PATH_MAX_]; int n = 0, i, cxx, msdk, ok;
     if (job) { set_msg(job == JOB_BUILD ? "Still building" : "Still running. Stop it first: Shift+F5", 0); return; }
     if (D->untitled && D->len) { saveThenBuild = run + 1; set_msg("Save it first, with a name such as hello.c", 0); start_save_as(D); return; }
+    if (find_java(file)) { java_start(onlyFile && !D->untitled && is_java_file(D->path) ? D->path : file, run); return; }
     if (!find_target(dir, file, onlyFile)) {
-        set_msg("Open a C or C++ file first, or make a new project (Ctrl+Shift+N)", 1); return;
+        set_msg("Open a C, C++ or Java file first, or make a new project (Ctrl+Shift+N)", 1); return;
     }
     if (!is_file(GCC_BIN "gcc")) {
         out_clear(); panel_show(PT_OUTPUT);
@@ -365,8 +442,8 @@ static void build_start(int run, int onlyFile) {
         out_say(OUT_DIM, "An ISO made by build.sh has it, unless it was left out there. Start that ISO, or install from it.", "", "");
         return;
     }
-    for (i = 0; i < ntabs; i++)
-        if (tabs[i]->modified && !tabs[i]->untitled && !do_save_to(tabs[i], tabs[i]->path)) return;
+    if (!save_changed()) return;
+    jobJava = 0;
 
     strlcpy_safe(jobDir, dir, sizeof jobDir);
     strlcpy_safe(jobName, base_name(file[0] ? file : dir), sizeof jobName);
@@ -413,11 +490,7 @@ static void build_start(int run, int onlyFile) {
     }
     a[n] = NULL;
 
-    out_clear(); probs_clear(); probStepped = 0;
-    if (!panelOpen || panelTab == PT_SEARCH) panel_show(PT_OUTPUT); else panelTab = PT_OUTPUT;
-    out_say(OUT_DIM, "Building ", file[0] ? base_name(file) : jobName, file[0] ? "" : " (the whole folder)");
-    jobDoc = D; jobCaret = D->caret; jobVer = D->ver;
-    builtHash = 0;
+    building(file[0] ? base_name(file) : jobName, file[0] ? "" : " (the whole folder)");
     job_spawn(JOB_BUILD, a, dir);
     if (!file[0] && !msdk) for (i = 0; i < nsrc; i++) free((void*)srcList[i]);
 }
@@ -898,7 +971,7 @@ static const MenuItem k_runmenu[] = {
     { "Optimise fully (builds slower)", "", CMD_FULL_SPEED },
     { "New project...", "Ctrl+Shift+N", CMD_NEW_PROJECT },
 };
-static const MenuItem k_kinds[] = { { "Window app", "", 0 }, { "Text program in C", "", 1 }, { "Text program in C++", "", 2 } };
+static const MenuItem k_kinds[] = { { "Window app", "", 0 }, { "Text program in C", "", 1 }, { "Text program in C++", "", 2 }, { "Java program", "", 3 } };
 static int menuOpen;
 static int npOpen, npKind; static Field fName; static char npErr[90];
 
@@ -911,7 +984,7 @@ static void np_rects(int box[4], int name[4], int kind[4], int btn[2][4]) {
     btn[1][0] = box[0] + w - 20 - 84; btn[0][0] = btn[1][0] - 10 - 92;
 }
 static const MenuItem* menu_items(int* n) {
-    *n = menuOpen == MENU_RUN ? (int)(sizeof k_runmenu / sizeof k_runmenu[0]) : 3;
+    *n = menuOpen == MENU_RUN ? (int)(sizeof k_runmenu / sizeof k_runmenu[0]) : (int)(sizeof k_kinds / sizeof k_kinds[0]);
     return menuOpen == MENU_RUN ? k_runmenu : k_kinds;
 }
 static void menu_rect(int* r) {
@@ -1002,6 +1075,18 @@ static const char k_cxx_program[] =
 "    if (std::cin >> name)\n"
 "        std::cout << \"Hello, \" << name << \"!\\n\";\n"
 "}\n";
+static const char k_java_program[] =
+"// F5 builds and runs it. What it prints appears below.\n"
+"import java.util.Scanner;\n"
+"\n"
+"public class Main {\n"
+"    public static void main(String[] args) {\n"
+"        System.out.print(\"What is your name? \");\n"
+"        Scanner in = new Scanner(System.in);\n"
+"        if (in.hasNextLine())\n"
+"            System.out.println(\"Hello, \" + in.nextLine() + \"!\");\n"
+"    }\n"
+"}\n";
 
 static void home_folder(char* out) {
 #ifdef CODE_HAS_MOSDESK
@@ -1016,7 +1101,9 @@ static void np_parent(char* out) {
     if (is_drive_root(treeRoot)) { home_folder(out); return; }
     strlcpy_safe(out, treeRoot, PATH_MAX_);
     join(p, sizeof p, treeRoot, "main.c"); join(q, sizeof q, treeRoot, "main.cpp");
-    if (is_file(p) || is_file(q)) dir_of(treeRoot, out, PATH_MAX_);
+    if (is_file(p) || is_file(q)) { dir_of(treeRoot, out, PATH_MAX_); return; }
+    join(p, sizeof p, treeRoot, "Main.java");
+    if (is_file(p)) dir_of(treeRoot, out, PATH_MAX_);
 }
 static void np_open(void) {
     npOpen = 1; npErr[0] = 0; field_set(&fName, "myapp"); fName.all = 1; focus = F_NAME;
@@ -1030,15 +1117,16 @@ static void np_create(void) {
         strlcpy_safe(npErr, "Use letters, numbers, - and _", sizeof npErr); return;
     }
     if (fName.len > 40) { strlcpy_safe(npErr, "Use a shorter name", sizeof npErr); return; }
+    if (npKind == 3 && !is_file(JAVA_BIN "javac")) { strlcpy_safe(npErr, "Java is not on this drive", sizeof npErr); return; }
     if (npKind == 0 && !have_sdk()) { strlcpy_safe(npErr, "Window apps need the SDK, which is not on this drive", sizeof npErr); return; }
     np_parent(parent); join(dir, sizeof dir, parent, fName.buf);
     if (mos_exists(dir) == 1) { strlcpy_safe(npErr, "There is something with this name already", sizeof npErr); return; }
     if (strlen(dir) > PATH_MAX_ - 40 || mos_mkdir(dir) < 0) { strlcpy_safe(npErr, "Could not create the folder", sizeof npErr); return; }
-    for (t = npKind == 0 ? k_window_app : npKind == 1 ? k_c_program : k_cxx_program; *t && o < (int)sizeof text - 60; t++) {
+    for (t = npKind == 0 ? k_window_app : npKind == 1 ? k_c_program : npKind == 2 ? k_cxx_program : k_java_program; *t && o < (int)sizeof text - 60; t++) {
         if (*t == '@') { memcpy(text + o, fName.buf, (size_t)fName.len); o += fName.len; } else text[o++] = *t;
     }
     text[o] = 0;
-    join(file, sizeof file, dir, npKind == 2 ? "main.cpp" : "main.c");
+    join(file, sizeof file, dir, npKind == 3 ? "Main.java" : npKind == 2 ? "main.cpp" : "main.c");
     if (!write_whole(file, text)) { strlcpy_safe(npErr, "Could not write the first file. Is the drive full?", sizeof npErr); return; }
     np_close();
     tree_set_root(dir); sbOn = 1;
@@ -1079,7 +1167,7 @@ static void np_press(int x, int y) {
 }
 static void np_key(int key, int mods) {
     if (key == K_ESC) { if (menuOpen) menuOpen = MENU_NONE; else np_close(); return; }
-    if (key == K_UP || key == K_DOWN) { npKind = (npKind + (key == K_UP ? 2 : 1)) % 3; npErr[0] = 0; return; }
+    if (key == K_UP || key == K_DOWN) { npKind = (npKind + (key == K_UP ? 3 : 1)) % 4; npErr[0] = 0; return; }
     if (key == K_ENTER || key == K_KPENTER) { if (menuOpen) menuOpen = MENU_NONE; else np_create(); return; }
     if (key == K_TAB) return;
     if (field_key(&fName, key, mods)) npErr[0] = 0;
