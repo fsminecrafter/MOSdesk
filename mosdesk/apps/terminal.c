@@ -49,10 +49,10 @@
 
 #define MAX_LINES   1200
 #define LINE_MAX    200
-#define INPUT_MAX   240
+#define INPUT_MAX   1024         /* as in the kernel terminal; Java programs need long lines */
 #define PATH_MAX_   192
 #define HISTORY     32
-#define MAX_ARGS    64
+#define MAX_ARGS    128
 #define FOLDER_MAX  1024         /* the most entries a folder holds */
 #define LH          17
 #define PAD         8
@@ -135,7 +135,7 @@ static int caret_on = 1;
     "(kernel level access)? y/N "
 static int password_mode;
 static int password_tries;
-static char root_pending[256];
+static char root_pending[sizeof(((syscall_root_t*)0)->command)];
 static int root_running;
 static int root_timer;
 static syscall_root_t root_request;
@@ -1249,6 +1249,13 @@ static void cmd_root(int argc, char** argv) {
     }
     root_pending[0] = '\0';
     if (strcmp(argv[1], "-v")) {
+        /* Never half a command: the kernel would run what is left of it. */
+        size_t need = 0;
+        for (int i = 1; i < argc; i++) need += strlen(argv[i]) + (strchr(argv[i], ' ') ? 3 : 1);
+        if (need > sizeof root_pending) {
+            error_line("root", "the command is too long (up to 255 characters)");
+            return;
+        }
         for (int i = 1; i < argc; i++) {
             if (i > 1) str_append(root_pending, sizeof root_pending, " ");
             /* Keep arguments with spaces together for the kernel. */
@@ -1977,7 +1984,17 @@ static void on_draw(int v) {
             y -= LH;
         }
         int room = cw - 2 * PAD - prompt_w - 6;
-        while (*shown && text_w(shown) > room) shown++;
+        if (text_w(shown) > room) {
+            size_t low = 0, high = strlen(shown);       /* the first character that fits */
+            while (low < high) {
+                size_t middle = (low + high) / 2;
+                if (text_w(shown + middle) > room) low = middle + 1;
+                else high = middle;
+            }
+            /* The caret is further left: from there on. */
+            if (password_mode != 1 && shown == input && (size_t)input_caret < low) low = (size_t)input_caret;
+            shown += low;
+        }
         text_at(cx + PAD + prompt_w, y, shown, color_text);
         if (caret_on && (!busy || (typing && (input_len || !at_line_start)))) {
             char before[INPUT_MAX];
