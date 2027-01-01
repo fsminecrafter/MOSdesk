@@ -102,6 +102,17 @@ int main(void) {
     MAIN("int main(void)\n{\n}\n", 1); MAIN("#include <a>\nint main() { }", 1); MAIN("void\nmain (void)\n{", 1);
     MAIN("int domain(void)\n{\n}\n", 0); MAIN("// int main(void)\nint x;\n", 0); MAIN("", 0);
 
+#define JMAIN(s, w) CHECK(java_has_main(s, (int)strlen(s)) == w, "java main in: %s", s)
+    JMAIN("class A {\n  public static void main(String[] a) {}\n}", 1); JMAIN("void main() {\n}", 1); JMAIN("static void  main (String... a)", 1);
+    JMAIN("// void main()\nclass A {}", 0); JMAIN("/* void main() */", 0); JMAIN("void domain() {}", 0); JMAIN("avoid main()", 0); JMAIN("void main", 0); JMAIN("/*", 0); JMAIN("", 0);
+#define PKG(s, d, w) do { n = java_package(s, (int)strlen(s), b, sizeof b); CHECK(n == d && !strcmp(b, w), "package of %s: %d '%s'", s, n, b); } while (0)
+    PKG("package a.b.c;\nclass A {}", 3, "a.b.c"); PKG("// x\n\n  package one ;", 1, "one"); PKG("class A {}\npackage b;", 0, ""); PKG("packages a;", 0, ""); PKG("", 0, "");
+    def(LANG_JAVA, "    public static int count(int a) {", "count", 90, 100, 22);
+    def(LANG_JAVA, "public class Shape extends Base {", "Shape", 90, 100, 13);
+    def(LANG_JAVA, "    private final List<String> names = new ArrayList<>();", "names", 70, 90, 31);
+    def(LANG_JAVA, "        Shape s = new Shape(3);", "Shape", 0, 0, -1);
+    def(LANG_JAVA, "        count(3);", "count", 0, 0, -1);
+
 #define DROP(s, w) do { char* p = cut(s, &n); drop_comments(p, n); CHECK(n == (int)strlen(w) && !memcmp(p, w, strlen(w)), "comments of %s: '%.*s'", s, n, p); free(p); } while (0)
     DROP("a /* b * c **/ d", "a              d"); DROP("a // b\nc", "a     \nc"); DROP("x \"/* no */\" /**/y", "x \"/* no */\"     y");
     DROP("/*/ a */b", "        b"); DROP("'\\'' // q", "'\\''     "); DROP("a /* open", "a        "); DROP("/", "/"); DROP("\"\\", "\"\\");
@@ -114,7 +125,7 @@ int main(void) {
         for (k = 0; k < n; k++) p[k] = al[(size_t)rand() % (sizeof al - 1)];
         Message m = message_read(p, n);
         if (m.path < 0 || m.pathLen < 0 || m.path + m.pathLen > n || m.msg > n) CHECK(0, "outside: %.*s", n, p);
-        definition_score(LANG_C, p, n, "main", 4, &at); has_main(p, n); drop_comments(p, n); include_name(p, n, b, sizeof b);
+        definition_score(LANG_C, p, n, "main", 4, &at); has_main(p, n); java_has_main(p, n); java_package(p, n, b, sizeof b); drop_comments(p, n); include_name(p, n, b, sizeof b);
         free(p);
     }
     printf("%d checks, %d failed\n", done, failed);

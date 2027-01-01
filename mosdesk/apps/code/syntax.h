@@ -25,7 +25,7 @@ enum { ST_NORMAL = 0, ST_BLOCK = 1, ST_TRIPLE_DQ = 2, ST_TRIPLE_SQ = 3, ST_FENCE
        ST_LONGSTR = 5, ST_TEMPLATE = 6 };
 
 enum { LANG_TEXT = 0, LANG_C, LANG_PY, LANG_SH, LANG_LUA, LANG_JS, LANG_JSON, LANG_MD,
-       LANG_MAKE, LANG_COUNT };
+       LANG_MAKE, LANG_JAVA, LANG_COUNT };
 
 /* flags */
 #define LF_PREPROC   0x001u   /* '#' directives at the start of a line */
@@ -101,6 +101,16 @@ static const Lang g_langs[LANG_COUNT] = {
         "Error JSON Math Symbol",
         "null undefined true false NaN Infinity console document window",
         "//", "/*", "*/", LF_SQSTR | LF_BACKTICK },
+    [LANG_JAVA] = { "Java",
+        "class interface enum record extends implements permits public private protected static final "
+        "abstract sealed native synchronized transient volatile strictfp default import package "
+        "module new instanceof throws var void",
+        "if else for while do switch case break continue return yield throw try catch finally assert",
+        "int long short byte char float double boolean String Object Integer Long Double Float Boolean "
+        "Character Byte Short List ArrayList Map HashMap Set HashSet Thread Runnable Exception "
+        "RuntimeException Math System StringBuilder Scanner Optional Stream",
+        "null true false this super",
+        "//", "/*", "*/", LF_CHAR | LF_TRIPLE | LF_CAPSCONST | LF_DECOR },
     [LANG_JSON] = { "JSON", "", "", "", "true false null",
         0, 0, 0, LF_JSONKEY },
     [LANG_MD] = { "Markdown", "", "", "", "", 0, 0, 0, LF_MARKDOWN },
@@ -459,7 +469,7 @@ static int lang_for_name(const char* name) {
         {"hh", LANG_C}, {"hxx", LANG_C}, {"ino", LANG_C}, {"inl", LANG_C},
         {"py", LANG_PY}, {"pyw", LANG_PY},
         {"sh", LANG_SH}, {"bash", LANG_SH}, {"zsh", LANG_SH}, {"ksh", LANG_SH},
-        {"lua", LANG_LUA},
+        {"lua", LANG_LUA}, {"java", LANG_JAVA},
         {"js", LANG_JS}, {"mjs", LANG_JS}, {"cjs", LANG_JS}, {"ts", LANG_JS}, {"jsx", LANG_JS}, {"tsx", LANG_JS},
         {"json", LANG_JSON}, {"jsonc", LANG_JSON},
         {"md", LANG_MD}, {"markdown", LANG_MD},

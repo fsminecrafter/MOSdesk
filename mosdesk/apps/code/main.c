@@ -1584,7 +1584,7 @@ static void draw_x(int cx, int cy, uint32_t c) {         /* a small cross centre
 static uint32_t lang_color(int lang) {
     switch (lang) {
         case LANG_C: return 0xFF5C9BD1; case LANG_PY: return 0xFFE5C453; case LANG_SH: return 0xFF8FC46F;
-        case LANG_LUA: return 0xFF5B7FE0; case LANG_JS: return 0xFFE2C95A; case LANG_JSON: return 0xFFD9A441;
+        case LANG_LUA: return 0xFF5B7FE0; case LANG_JAVA: return 0xFFE58A4B; case LANG_JS: return 0xFFE2C95A; case LANG_JSON: return 0xFFD9A441;
         case LANG_MD: return 0xFF6CB4E4; case LANG_MAKE: return 0xFFD0773F; default: return 0xFF8A909B;
     }
 }
