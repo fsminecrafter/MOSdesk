@@ -108,7 +108,7 @@ int main(int argc, char** argv) {
     cursor_y = 400;
 
     uint32_t* partial = malloc(bytes);
-    int failures = 0, partial_frames = 0;
+    int failures = 0, partial_frames = 0, hidden_frames = 0;
     const char* recent[6] = {"", "", "", "", "", ""};
     for (int step = 0; step < steps && failures < 5; step++) {
         int window = (int)rng((uint32_t)harness_nwin);
@@ -235,6 +235,21 @@ int main(int argc, char** argv) {
             info->flags |= SYSCALL_WINDOW_FOCUSED;
         }
 
+        /* The pointer onto or off a window that hides it. Its own random
+         * numbers, so that the steps above stay the ones they were. */
+        static uint32_t pointer_state = 0x2468ACEu;
+        uint32_t steps_state = rng_state;
+        rng_state = pointer_state;
+        if (rng(5u) == 0u && harness_nwin) {
+            syscall_window_info_t* over = &harness_windows[rng((uint32_t)harness_nwin)];
+            over->flags ^= SYSCALL_WINDOW_HIDE_CURSOR;
+            cursor_x = (int32_t)over->x + (int32_t)rng(over->width);
+            cursor_y = (int32_t)over->y + (int32_t)rng(over->height + 40u);
+            screens_keep(&cursor_x, &cursor_y);
+        }
+        pointer_state = rng_state;
+        rng_state = steps_state;
+
         if (getenv("NOANIM")) {
             desktop_settings.anim_open = desktop_settings.anim_close = 0u;
             desktop_settings.anim_interface = 0u;
@@ -248,6 +263,7 @@ int main(int argc, char** argv) {
         frame();
         bool was_partial = !damage_everything && damage_count;
         partial_frames += was_partial;
+        hidden_frames += cursor_hidden;
         memcpy(partial, harness_fb, bytes);
         scene_valid = false;
         frame();
@@ -331,6 +347,6 @@ int main(int argc, char** argv) {
         }
     }
     printf("damage test: %d steps, %d partial repaints, all match a full "
-           "repaint\n", steps, partial_frames);
+           "repaint, %d without a pointer\n", steps, partial_frames, hidden_frames);
     return 0;
 }
