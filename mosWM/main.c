@@ -408,7 +408,13 @@ static uint32_t cursor_patch[CURSOR_PATCH_SIZE * CURSOR_PATCH_SIZE];
 #define SYSCALL_WINDOW_POINTER_LOCK (1u << 6)
 #define SYSCALL_WINDOW_EVENT_MOUSE_RELATIVE (SYSCALL_WINDOW_EVENT_MOUSE_WHEEL + 1)
 #endif
+#ifndef SYSCALL_WINDOW_HIDE_CURSOR
+#define SYSCALL_WINDOW_HIDE_CURSOR (1u << 7)
+#endif
 static bool cursor_drawn;
+/* The cursor is over the content of the focused window, which has
+ * SYSCALL_WINDOW_HIDE_CURSOR (it draws its own). Set for every frame. */
+static bool cursor_hidden;
 /* Pointer lock: the focused window has SYSCALL_WINDOW_POINTER_LOCK (a
  * game). The cursor is hidden and stays where it is; the window gets the
  * mouse's own movement as SYSCALL_WINDOW_EVENT_MOUSE_RELATIVE. It ends
@@ -5447,7 +5453,7 @@ static void present_frame(bool full, const rect_t* areas,
     signature = hash_u64(signature, ((uint64_t)cursor_fill_color << 32) |
                                     scale);
     signature = hash_text(signature, cached_cursor_pack);
-    signature = hash_u64(signature, pointer_locked);
+    signature = hash_u64(signature, pointer_locked || cursor_hidden);
     if (!full && !area_count && cursor_drawn &&
         signature == cursor_drawn_signature)
         return;
@@ -5478,7 +5484,7 @@ static void present_frame(bool full, const rect_t* areas,
     if (width > (int32_t)CURSOR_PATCH_SIZE) width = (int32_t)CURSOR_PATCH_SIZE;
     if (height > (int32_t)CURSOR_PATCH_SIZE)
         height = (int32_t)CURSOR_PATCH_SIZE;
-    if (pointer_locked) width = height = 0;     /* hidden */
+    if (pointer_locked || cursor_hidden) width = height = 0;
     if (width > 0 && height > 0) {
         for (int32_t row = 0; row < height; row++)
             copy_pixels(cursor_patch + (size_t)row * CURSOR_PATCH_SIZE,
@@ -9874,6 +9880,28 @@ static void collect_damage(const syscall_window_info_t* windows,
         damage_everything = true;
 }
 
+static bool window_hides_cursor(const syscall_window_info_t* windows,
+                                uint64_t count) {
+    if (auth_state != AUTH_NONE || menu_open || dialog_kind != DIALOG_NONE ||
+        start_menu_open || sound_menu_open || net_menu_open || dragging_id ||
+        !focused_id)
+        return false;
+    for (uint64_t i = 0; i < count; i++) {
+        const syscall_window_info_t* info = &windows[i];
+        if (info->id != focused_id) continue;
+        if (!(info->flags & SYSCALL_WINDOW_HIDE_CURSOR) || !window_shown(info))
+            return false;
+        int32_t x = cursor_x - content_left(info);
+        int32_t y = cursor_y - content_top(info);
+        if (x < 0 || y < 0 || x >= (int32_t)info->width ||
+            y >= (int32_t)info->height)
+            return false;
+        /* The taskbar is above every window but a full-screen one. */
+        return borderless(info) || !on_panel(cursor_x, cursor_y);
+    }
+    return false;
+}
+
 static void render(const syscall_window_info_t* windows, uint64_t count) {
     anim_frame(windows, count);
     anim_remember_windows(windows, count);
@@ -9913,6 +9941,7 @@ static void render(const syscall_window_info_t* windows, uint64_t count) {
         scene_valid = true;
     }
     debug_lap(PROFILE_PANEL);
+    cursor_hidden = window_hides_cursor(windows, count);
     present_frame(damage_everything, damage, damage_everything ? 0u
                                                                : damage_count);
     debug_lap(PROFILE_PRESENT);
